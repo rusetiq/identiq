@@ -26,7 +26,7 @@ def benchmark(path, runs):
     engine = FaceEngine(ROOT / 'models')
     totals, frame_counts = [], []
     with tempfile.TemporaryDirectory() as directory:
-        app = create_app(Path(directory) / 'benchmark.sqlite', engine)
+        app = create_app(Path(directory) / 'benchmark.sqlite', engine, check_startup=False)
         attendance = app.extensions['attendance']
         client = app.test_client()
         login = app.extensions['portal_access'].staff_login_path

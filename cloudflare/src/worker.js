@@ -12,14 +12,130 @@ async function body(request){
   if(!data||typeof data!=='object'||Array.isArray(data))fail(400,'JSON object required');return data;
 }
 const stmt=(env,sql,...args)=>env.DB.prepare(sql).bind(...args);
+
+async function startupEnabled(env){
+  const row=await env.DB.prepare('SELECT enabled FROM startup_check WHERE id=1').first();
+  if(!row)fail(503,'Startup check is unavailable');
+  return row.enabled===1;
+}
+
+const utf8=new TextEncoder();
+async function sameSecret(left,right){
+  return crypto.subtle.timingSafeEqual(await crypto.subtle.digest('SHA-256',utf8.encode(left)),
+    await crypto.subtle.digest('SHA-256',utf8.encode(right)));
+}
+
+async function passwordVerifier(env,salt,credentials){
+  if(!env.CHECK_PASSWORD_PEPPER)fail(503,'Startup password protection is not configured');
+  const key=await crypto.subtle.importKey('raw',utf8.encode(env.CHECK_PASSWORD_PEPPER),
+    {name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const signature=await crypto.subtle.sign('HMAC',key,utf8.encode(salt+':'+credentials));
+  return Array.from(new Uint8Array(signature),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+
+async function changeCheck(request,env,url){
+  if(!['GET','POST'].includes(request.method)){
+    return new Response(null,{status:405,headers:{'Allow':'GET, POST','Cache-Control':'no-store'}});
+  }
+  if(url.protocol==='http:'){
+    url.protocol='https:';
+    return Response.redirect(url,308);
+  }
+  const credentials=request.headers.get('Authorization')?.match(/^Basic (\S+)$/i)?.[1];
+  let supplied;
+  if(credentials){
+    try{supplied=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(credentials),character=>character.charCodeAt(0)));}
+    catch{/* An invalid Basic credential follows the normal challenge path. */}
+  }
+  let state;
+  let authorized=false;
+  if(supplied?.startsWith('admin:')){
+    state=await env.DB.prepare('SELECT enabled,password_salt,password_hash FROM startup_check WHERE id=1').first();
+    if(!state)fail(503,'Startup check is unavailable');
+    if(state.password_hash){
+      authorized=await sameSecret(await passwordVerifier(env,state.password_salt,supplied),state.password_hash);
+    }else{
+      if(!env.CHECK_ADMIN_PASSWORD)fail(503,'Startup check admin password is not configured');
+      authorized=await sameSecret(supplied,'admin:'+env.CHECK_ADMIN_PASSWORD);
+    }
+  }
+  if(!authorized){
+    return new Response('Administrator sign-in required',{status:401,headers:{
+      'WWW-Authenticate':'Basic realm="Identiq startup check", charset="UTF-8"','Cache-Control':'no-store',
+    }});
+  }
+  if(request.method==='POST'){
+    if(request.headers.get('Origin')!==url.origin)fail(403,'Same-origin form required');
+    if(request.headers.get('Content-Type')?.split(';',1)[0]!=='application/x-www-form-urlencoded')
+      fail(415,'Submit the startup check form');
+    const form=new URLSearchParams(await request.text());
+    if(form.get('action')==='password'){
+      const current=form.get('current_password'), next=form.get('new_password');
+      if(current===null||!await sameSecret(supplied,'admin:'+current))fail(403,'Current password is incorrect');
+      if(next===null||next.length<16||next.length>128||form.get('confirm_password')!==next)
+        fail(400,'Enter matching new passwords of 16 to 128 characters');
+      if(next===current)fail(400,'Choose a different password');
+      const salt=random(), verifier=await passwordVerifier(env,salt,'admin:'+next);
+      const result=await stmt(env,'UPDATE startup_check SET password_salt=?,password_hash=? WHERE id=1 AND password_hash IS ?',
+        salt,verifier,state.password_hash).run();
+      if(result.meta.changes!==1)fail(409,'Password changed. Sign in again.');
+    }else{
+      const entries=form.getAll('enabled');
+      if(entries.length!==1||!['true','false'].includes(entries[0]))fail(400,'Choose enabled or disabled');
+      const result=await stmt(env,'UPDATE startup_check SET enabled=? WHERE id=1 AND password_hash IS ?',
+        Number(entries[0]==='true'),state.password_hash).run();
+      if(result.meta.changes!==1)fail(409,'Password changed. Sign in again.');
+    }
+    return new Response(null,{status:303,headers:{'Location':'/change-check','Cache-Control':'no-store'}});
+  }
+  const enabled=state.enabled===1;
+  return new Response(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Identiq startup check</title>
+</head>
+<body>
+  <main>
+    <h1>Identiq startup check</h1>
+    <p>Startup is <strong>${enabled?'enabled':'disabled'}</strong>.</p>
+    <p>Changes take effect the next time Identiq starts.</p>
+    <form method="post" action="/change-check">
+      <button name="enabled" value="true"${enabled?' disabled':''}>Enable startup</button>
+      <button name="enabled" value="false"${enabled?'':' disabled'}>Disable startup</button>
+    </form>
+    <section>
+      <h2>Change admin password</h2>
+      <form method="post" action="/change-check">
+        <input type="hidden" name="action" value="password">
+        <p><label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label></p>
+        <p><label>New password <input name="new_password" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label></p>
+        <p><label>Confirm new password <input name="confirm_password" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label></p>
+        <button type="submit">Change password</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>`,{headers:{
+    'Content-Type':'text/html; charset=UTF-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+    'Content-Security-Policy':"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  }});
+}
+
 export default {
   async fetch(request,env){
     try{return await route(request,env);}catch(error){return json({error:error.status?error.message:'Internal API error'},error.status||500);}
   }
 };
 async function route(request,env){
-  const path=new URL(request.url).pathname,method=request.method;
+  const url=new URL(request.url),path=url.pathname,method=request.method;
   if(path==='/health'&&method==='GET')return json({ok:true,service:'identiq-api'});
+  if(path==='/check'){
+    if(method!=='GET')return new Response(null,{status:405,headers:{'Allow':'GET','Cache-Control':'no-store'}});
+    return json(await startupEnabled(env));
+  }
+  if(path==='/change-check')return changeCheck(request,env,url);
   const token=request.headers.get('Authorization')?.replace(/^Bearer /,'');
   if(!token)fail(401,'API key required');
   const digest=await hash(token);

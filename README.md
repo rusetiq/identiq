@@ -14,7 +14,7 @@ On macOS or Linux, from this folder:
 
 On macOS, you can also double-click **Start Identiq.command**. Open **http://localhost:8080** in Chrome, Edge, Firefox, or Safari. Sign in with the initial login ID and password in `data/staff-login.json` (created automatically and readable only by the laptop owner). Use **Staff login settings** to choose your own credentials; saving signs out every staff session and removes the initial credential file. Click **Enable camera** and allow camera access. If camera access is unavailable in the Codex preview, open that address in your regular browser.
 
-The first run creates `.venv`, installs the Python dependencies, and downloads the YuNet detector plus the approximately 166 MB ArcFace model. Later runs work offline. Python 3.11 or later is required; this project was tested on Python 3.12. To use another port: `PORT=8081 ./run.sh`.
+The first run creates `.venv`, installs the Python dependencies, and downloads the YuNet detector plus the approximately 166 MB ArcFace model. Each launch requires internet access to verify that [Identiq startup is enabled](https://identiq.rstq.tech/check). Once the server starts, local attendance can continue without internet access. Python 3.11 or later is required. To use another port, run `PORT=8081 ./run.sh`.
 
 ## Use
 

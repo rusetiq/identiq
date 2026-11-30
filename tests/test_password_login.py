@@ -48,7 +48,7 @@ def test_staff_rotation_invalidates_all_sessions_and_survives_restart(setup):
     response=client.patch('/api/staff/account',json=new,headers=headers)
     assert response.json['signed_out'] and not (database.parent/'staff-login.json').exists()
     assert client.get('/api/people').status_code==401 and other.get('/api/people').status_code==401
-    restarted=create_app(database,engine).test_client()
+    restarted=create_app(database,engine,check_startup=False).test_client()
     assert not (database.parent/'staff-login.json').exists()
     assert restarted.post('/api/staff/login',json=credentials,headers=PORTAL_HEADERS).status_code==422
     assert restarted.post('/api/staff/login',json=new,headers=PORTAL_HEADERS).status_code==200

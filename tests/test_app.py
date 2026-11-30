@@ -66,7 +66,7 @@ def image():
 def setup(tmp_path):
     engine = FakeEngine()
     database = tmp_path / "private" / "test.sqlite3"
-    app = create_app(database, engine)
+    app = create_app(database, engine, check_startup=False)
     app.config["TESTING"] = True
     client = app.test_client()
     credentials = json.loads(app.extensions['portal_access'].staff_login_path.read_text())

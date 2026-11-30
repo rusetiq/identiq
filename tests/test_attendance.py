@@ -157,7 +157,7 @@ def test_closed_records_load_after_app_restart(setup,image):
     client,headers,engine,database=setup;enroll(client,headers,image)
     sid=start(client,headers).json['session']['id']
     client.post(f'/api/attendance/sessions/{sid}/finish',json={},headers=headers)
-    restarted=create_app(database,FakeEngine()).test_client()
+    restarted=create_app(database,FakeEngine(),check_startup=False).test_client()
     credentials=json.loads((database.parent/'staff-login.json').read_text())
     restarted.post('/api/staff/login',json=credentials,headers={'X-Portal-Request':'1'})
     result=restarted.get(f'/api/attendance/sessions/{sid}').json['session']

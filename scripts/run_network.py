@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 import shutil
 import socket
+from startup_check import STARTUP_BLOCKED, StartupCheckError
 
 NETWORK_SETTINGS=ROOT/'data'/'network.json'
 
@@ -271,6 +272,9 @@ if __name__ == '__main__':
         else:
             from watch_network import main as supervised_main
             sys.exit(supervised_main())
+    except StartupCheckError as error:
+        print(error, file=sys.stderr)
+        sys.exit(STARTUP_BLOCKED)
     except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         print(f'Could not start network server: {error}', file=sys.stderr)
         sys.exit(1)

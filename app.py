@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import secrets
+import sys
 import threading
 import tempfile
 import time
@@ -25,6 +26,7 @@ from build_info import installed_build
 from web_assets import WebAssets
 from database_transfer import create_backup, merge_backup
 from cloud_sync import CloudSync
+from startup_check import STARTUP_BLOCKED, StartupCheckError, require_startup_enabled
 
 import ssl
 
@@ -49,7 +51,9 @@ class _QuietDisconnectFilter(logging.Filter):
 logging.getLogger("werkzeug").addFilter(_QuietDisconnectFilter())
 
 
-def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmation=True):
+def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmation=True, check_startup=True):
+    if check_startup:
+        require_startup_enabled()
     app = Flask(__name__)
     running_build=installed_build()
     assets = WebAssets(ROOT/'static',running_build)
@@ -680,5 +684,9 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
 
 
 if __name__ == "__main__":
-    create_app(fast_confirmation=os.environ.get("IDENTIQ_DEV_FAST_CONFIRMATION", "1") == "1").run(
-        host="127.0.0.1", port=int(os.environ.get("PORT", "8080")), debug=False, threaded=True)
+    try:
+        create_app(fast_confirmation=os.environ.get("IDENTIQ_DEV_FAST_CONFIRMATION", "1") == "1").run(
+            host="127.0.0.1", port=int(os.environ.get("PORT", "8080")), debug=False, threaded=True)
+    except StartupCheckError as error:
+        print(error, file=sys.stderr)
+        sys.exit(STARTUP_BLOCKED)
