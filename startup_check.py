@@ -33,5 +33,5 @@ def require_startup_enabled():
         if value == b'true':
             return
         if value == b'false':
-            raise StartupCheckError('Identiq startup is disabled. Contact the administrator.')
+            raise StartupCheckError('Error in startup procedure, please contact Aarush')
     raise StartupCheckError(f'Identiq received an invalid startup response from {CHECK_URL}.')

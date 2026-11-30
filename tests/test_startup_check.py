@@ -23,7 +23,7 @@ def test_app_factory_checks_every_launch_before_touching_the_database(tmp_path, 
     monkeypatch.setattr(startup_check, 'build_opener', lambda handler: SimpleNamespace(open=open_check))
     database = tmp_path / 'private' / 'school.sqlite3'
 
-    with pytest.raises(startup_check.StartupCheckError, match='startup is disabled'):
+    with pytest.raises(startup_check.StartupCheckError, match='^Error in startup procedure, please contact Aarush$'):
         create_app(database, FakeEngine())
     assert not database.parent.exists()
 
@@ -31,7 +31,7 @@ def test_app_factory_checks_every_launch_before_touching_the_database(tmp_path, 
     assert app.test_client().get('/').status_code == 200
     assert database.exists()
 
-    with pytest.raises(startup_check.StartupCheckError, match='startup is disabled'):
+    with pytest.raises(startup_check.StartupCheckError, match='^Error in startup procedure, please contact Aarush$'):
         create_app(database, FakeEngine())
     assert [request.get_full_url() for request in requests] == [startup_check.CHECK_URL] * 3
     assert all(request.get_method() == 'GET' for request in requests)
