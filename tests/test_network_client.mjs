@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import fs from 'node:fs';
 function client(fetch){
   const timers=[];
-  const context=vm.createContext({window:{},fetch,AbortController,setTimeout:callback=>{timers.push(callback);return timers.length;},clearTimeout(){}});
+  const context=vm.createContext({window:{},fetch,AbortController,ReadableStream,TextDecoder,
+    setTimeout:callback=>{timers.push(callback);return timers.length;},clearTimeout(){}});
   vm.runInContext(fs.readFileSync('static/network.js','utf8'),context);
   return {net:context.window.IdentiqNetwork,timers};
 }
@@ -45,4 +46,35 @@ test('diagnostic records contain neither submitted credentials nor student ident
   assert.doesNotMatch(JSON.stringify(failure),/123|Private|password|Student/);
   ok=true;await net.request('/connection-check?format=json');assert.equal(net.lastFailure().recovered,false);
   await net.request('/api/people/123/profile');assert.equal(net.lastFailure().recovered,true);
+});
+
+test('a streamed check-in is delivered before the rest of the burst',async()=>{
+  let writer, finish;
+  const first = new Promise(resolve=>{finish=resolve;});
+  const encode = text => new TextEncoder().encode(text);
+  const body = new ReadableStream({start(controller){writer=controller;}});
+  const {net}=client(async(path,input)=>{
+    assert.equal(input.headers.Accept,'application/x-ndjson');
+    return {status:200,ok:true,headers:new Headers({'Content-Type':'application/x-ndjson'}),body};
+  });
+  let complete = false;
+  const request = net.request('/api/recognize/group',{onScan:finish}).then(result=>{complete=true;return result;});
+  writer.enqueue(encode('{"scan":{"faces":[],"message":"ch'));
+  writer.enqueue(encode('ecked in"}}\n'));
+  assert.equal((await first).message,'checked in');
+  assert.equal(complete,false);
+  writer.enqueue(encode('{"scan":{"faces":[]}}\n{"done":true}\n'));
+  writer.close();
+  assert.equal((await request).scans.length,2);
+});
+
+test('a broken scan stream rejects and keeps only previously delivered results',async()=>{
+  let delivered=0;
+  const body = new ReadableStream({start(controller){
+    controller.enqueue(new TextEncoder().encode('{"scan":{"faces":[]}}\n'));
+    controller.close();
+  }});
+  const {net}=client(async()=>({status:200,ok:true,headers:new Headers({'Content-Type':'application/x-ndjson'}),body}));
+  await assert.rejects(net.request('/api/recognize/group',{onScan(){delivered++;}}),error=>error.code==='invalid_response');
+  assert.equal(delivered,1);
 });

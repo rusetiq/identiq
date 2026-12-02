@@ -45,6 +45,60 @@ class FakeEngine:
         return self.extract_group(frame)
 
 
+def test_matching_index_stays_warm_after_profile_only_edits(tmp_path):
+    database = tmp_path / 'private' / 'identity.sqlite3'
+    store = Store(database)
+    person = store.enroll('Alex', [vector()] * 5)
+    with store.connect() as db:
+        db.execute('DROP TRIGGER identity_change_people_update')
+        db.execute("""CREATE TRIGGER revision_people_update AFTER UPDATE ON people
+            BEGIN UPDATE identity_revision SET value=value+1 WHERE id=1; END""")
+
+    store = Store(database)
+    cached = store.identity_snapshot()
+    store.update_student_profile(person['id'], 'A1', 'Class 7')
+    assert store.identity_snapshot() is cached
+
+    with store.connect() as db:
+        db.execute('UPDATE people SET name=name WHERE id=?', (person['id'],))
+    assert store.identity_snapshot() is cached
+
+    with store.connect() as db:
+        db.execute('UPDATE people SET name=? WHERE id=?', ('Alex Updated', person['id']))
+    assert store.candidates(vector())[0]['name'] == 'Alex Updated'
+    assert store.identity_snapshot()[0] == cached[0] + 1
+
+
+def test_incremental_matching_index_matches_fresh_rebuild(tmp_path):
+    database = tmp_path / 'private' / 'identity.sqlite3'
+    store = Store(database)
+    first = store.enroll('Alex', [vector(0)] * 5)
+    second = store.enroll('Taylor', [vector(1)] * 5)
+    store.identity_snapshot()
+
+    def check_snapshot():
+        actual = store.identity_snapshot()
+        fresh = Store(database).identity_snapshot()
+        assert actual[:2] == fresh[:2]
+        np.testing.assert_array_equal(actual[2], fresh[2])
+        return actual
+
+    with store.connect() as db:
+        # Reassignment changes both affected rows in the matching matrix.
+        db.execute('UPDATE embeddings SET person_id=? WHERE rowid IN '
+                   '(SELECT rowid FROM embeddings WHERE person_id=? LIMIT 1)', (second['id'], first['id']))
+    check_snapshot()
+
+    store.enroll('Jordan', [vector(2)] * 5)
+    store.delete(first['id'])
+    assert [person['name'] for person in check_snapshot()[1]] == ['Taylor', 'Jordan']
+
+    with store.connect() as db:
+        db.execute("UPDATE people SET name='Taylor Updated' WHERE id=?", (second['id'],))
+        db.execute('DELETE FROM identity_changes WHERE revision=(SELECT value FROM identity_revision)')
+    assert check_snapshot()[1][0]['name'] == 'Taylor Updated'
+
+
 _frames = itertools.count(1)
 
 

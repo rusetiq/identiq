@@ -10,9 +10,12 @@ import platform
 import sqlite3
 import threading
 import time
+from bisect import bisect_left
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 import cv2
@@ -25,6 +28,8 @@ from attendance_policy import MATCH_THRESHOLD, MATCH_MARGIN, MIN_FACE_PIXELS, qu
 SAMPLES = 5
 MAX_FACES = 20
 EMBEDDING_DIMENSION = 512
+IDENTITY_CHANGE_WINDOW = 256
+ROSTER_CHANGE_WINDOW = 512
 ENROLLMENT_THRESHOLD = 0.45
 ENROLLMENT_MARGIN = 0.06
 logger = logging.getLogger(__name__)
@@ -90,6 +95,11 @@ def decode_frame(value):
     return frame
 
 
+def frame_fingerprint(frame):
+    # Hash decoded pixels so JPEG metadata cannot make a repeat frame count.
+    return hashlib.sha256(memoryview(frame)).hexdigest()
+
+
 def _lift_shadows(image, sample):
     """Use a small luminance sample and preserve highlights and black levels."""
     luminance = cv2.mean(cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY))[0]
@@ -100,11 +110,39 @@ def _lift_shadows(image, sample):
     return cv2.LUT(image, curve)
 
 
+def _merge_face_detections(detail, compact):
+    """Merge two YuNet passes, preserving confidence and tie order."""
+    faces = np.concatenate((detail, compact))
+    if len(faces) < 2:
+        return faces
+    faces = faces[np.argsort(-faces[:, 14], kind='stable')]
+    left, top, width, height = faces[:, :4].T
+    right, bottom = left + width, top + height
+    overlap_width = np.maximum(0, np.minimum(right[:, None], right) - np.maximum(left[:, None], left))
+    overlap_height = np.maximum(0, np.minimum(bottom[:, None], bottom) - np.maximum(top[:, None], top))
+    intersections = overlap_width * overlap_height
+    area = width * height
+    unions = area[:, None] + area - intersections
+    iou = np.divide(intersections, unions, out=np.zeros_like(intersections), where=unions > 0)
+    overlapping = iou > .45
+    removed = np.zeros(len(faces), dtype=bool)
+    kept = []
+    for index in range(len(faces)):
+        if not removed[index]:
+            kept.append(index)
+            removed |= overlapping[index]
+    return faces[kept]
+
+
+def _available_cpu_count():
+    return getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+
+
 def _cpu_recognizer(model_path):
     options = ort.SessionOptions()
     # Share a small pool between inference calls and leave capacity for YuNet
     # and concurrent requests. Idle inference workers should yield to them.
-    options.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 1) // 2))
+    options.intra_op_num_threads = max(1, min(5, _available_cpu_count() // 2))
     options.inter_op_num_threads = 1
     options.add_session_config_entry('session.intra_op.allow_spinning', '0')
     # Each ArcFace invocation receives one aligned crop, including group scans.
@@ -153,11 +191,15 @@ def _recognizer_for_device(model_path, cache_root):
 class FaceEngine:
     def __init__(self, model_dir):
         self._detector_lock = threading.Lock()
+        self._compact_lock = threading.Lock()
         self._detail_lock = threading.Lock()
-        detector_args = (str(model_dir / "face_detection_yunet_2023mar.onnx"),
+        detector_path = model_dir / 'face_detection_yunet_2023mar.onnx'
+        detector_args = (str(detector_path),
                          "", (640, 480), 0.75, 0.3, max(80, MAX_FACES * 4))
         self.detector = cv2.FaceDetectorYN.create(*detector_args)
         # YuNet can reuse its inference buffers across scans of the same size.
+        # Keep compact scans from resizing the detector used for wide frames.
+        self.compact_detector = cv2.FaceDetectorYN.create(*detector_args)
         self.detail_detector = cv2.FaceDetectorYN.create(*detector_args)
         model_path = model_dir / "arcface_w600k_r50.onnx"
         if not model_path.is_file():
@@ -166,14 +208,35 @@ class FaceEngine:
         self._model_fallback_lock = threading.Lock()
         self.recognizer, self._accelerated = _recognizer_for_device(
             model_path, model_dir.parent / 'data' / 'coreml-cache')
+        available_cpus = _available_cpu_count()
+        if self._accelerated:
+            from yunet_acceleration import CoreMLYuNet
+            self._accelerated_detector = CoreMLYuNet(detector_path, model_dir.parent / 'data' / 'coreml-cache')
+        elif available_cpus >= 4:
+            from yunet_acceleration import CpuYuNet
+            self._accelerated_detector = CpuYuNet(detector_path, available_cpus)
         self.recognizer_input = self.recognizer.get_inputs()[0].name
         self.recognizer_output = self.recognizer.get_outputs()[0].name
         self._embedding_cache = OrderedDict()
         self._embedding_cache_lock = threading.Lock()
-        self.embedding_workers = min(4, os.cpu_count() or 1)
+        self.embedding_workers = min(4, available_cpus)
         self._embedding_slots = threading.BoundedSemaphore(3)
         self._embedding_pool = ThreadPoolExecutor(max_workers=self.embedding_workers,
                                                   thread_name_prefix='face-embedding')
+
+    def warmup(self):
+        """Prepare common scan sizes without spending camera frames on warmup."""
+        detector = getattr(self, '_accelerated_detector', None)
+        if detector is not None:
+            detector.warm_compact()
+        if self._accelerated:
+            return
+        probe = np.zeros((1, 3, 112, 112), dtype=np.float32)
+        with self._embedding_slots:
+            self._embedding_pool.submit(self._run_recognizer, probe).result()
+        blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        for size in (640, 960, 1920):
+            self._detect_at_size(blank, size)
 
     def _arcface_embedding(self, image, face):
         if hasattr(self.recognizer, "alignCrop") and hasattr(self.recognizer, "feature"):
@@ -233,10 +296,20 @@ class FaceEngine:
         height, width = image.shape[:2]
         scale = min(1.0, max_side / max(width, height))
         detector_image = cv2.resize(image, (round(width * scale), round(height * scale))) if scale < 1 else image
+        accelerated = getattr(self, '_accelerated_detector', None)
+        if accelerated is not None:
+            faces = accelerated.detect(detector_image)
+            if faces is not None:
+                faces[:, :14] /= scale
+                return faces
         # YuNet stores the input size on the detector. Keep sizing and
         # detection together, then release it before quality checks or ArcFace.
-        detector, lock = ((self.detail_detector, self._detail_lock) if max_side > 960
-                          else (self.detector, self._detector_lock))
+        if max_side > 960:
+            detector, lock = self.detail_detector, self._detail_lock
+        elif max_side <= 640:
+            detector, lock = self.compact_detector, self._compact_lock
+        else:
+            detector, lock = self.detector, self._detector_lock
         with lock:
             detector.setInputSize((detector_image.shape[1], detector_image.shape[0]))
             _, faces = detector.detect(detector_image)
@@ -247,6 +320,15 @@ class FaceEngine:
         return faces
 
     def _detect(self, image, max_side=640, far=False):
+        if far:
+            step = max(1, max(image.shape[:2]) // 8)
+            # A blank camera frame cannot supply facial detail. Confirm the
+            # whole image is flat so a face between sampled points still runs.
+            if np.all(image[::step, ::step] == image[0, 0]):
+                color = tuple(map(int, image[0, 0]))
+                equal_pixels = cv2.inRange(image, color, color)
+                if cv2.countNonZero(equal_pixels) == image.shape[0] * image.shape[1]:
+                    return np.empty((0, 15), dtype=np.float32)
         faces=self._detect_at_size(image,max_side)
         detailed_size = min(1920, max(image.shape[:2]))
         # A second, larger pass preserves small facial features without upscaling
@@ -254,19 +336,7 @@ class FaceEngine:
         if far and max(image.shape[:2])>max_side and (not len(faces) or np.min(faces[:,2:4])<128):
             detailed=self._detect_at_size(image,detailed_size)
             if len(detailed):
-                candidates=np.concatenate([detailed,faces])
-                kept=[]
-                for face in sorted(candidates,key=lambda f:float(f[14]),reverse=True):
-                    duplicate=False
-                    for existing in kept:
-                        left,top=max(face[0],existing[0]),max(face[1],existing[1])
-                        right,bottom=min(face[0]+face[2],existing[0]+existing[2]),min(face[1]+face[3],existing[1]+existing[3])
-                        intersection=max(0,right-left)*max(0,bottom-top)
-                        union=face[2]*face[3]+existing[2]*existing[3]-intersection
-                        if union>0 and intersection/union>.45:
-                            duplicate=True;break
-                    if not duplicate:kept.append(face)
-                faces=np.asarray(kept,dtype=np.float32)
+                faces = _merge_face_detections(detailed, faces)
         if not len(faces):
             step = max(1, max(image.shape[:2]) // 32)
             sample = image[::step, ::step]
@@ -350,26 +420,32 @@ class FaceEngine:
             if extract and analysis['status'] == 'ready':
                 ready_faces.append((analysis, face))
             faces.append(analysis)
-        embeddings = self._embed_faces(image, [face for _, face in ready_faces])
+        embeddings, frame_id = self._embed_faces(
+            image, [face for _, face in ready_faces], fingerprint=attendance and len(ready_faces) == 1)
         for (analysis, _), embedding in zip(ready_faces, embeddings):
             analysis['embedding'] = embedding
         ready = sum(face['status'] == 'ready' for face in faces)
-        return {"status": "ready" if ready else "adjust", "face_count": len(faces), "ready_count": ready, "faces": faces,
+        result = {"status": "ready" if ready else "adjust", "face_count": len(faces), "ready_count": ready, "faces": faces,
                 "code": None if ready else "no_face" if not faces else "quality",
                 "message": f"{len(faces)} faces detected · {ready} ready to recognize." if faces else "No faces detected. Look toward the camera."}
+        if frame_id is not None:
+            result['_frame_id'] = frame_id
+        return result
 
-    def _embed_faces(self, image, faces):
+    def _embed_faces(self, image, faces, *, fingerprint=False):
         if not faces:
-            return []
+            return [], None
         pool = getattr(self, '_embedding_pool', None)
         if pool is None:
-            return [self._arcface_embedding(image, face) for face in faces]
+            return [self._arcface_embedding(image, face) for face in faces], None
         # Bound outstanding work across requests as well as the worker count.
         # Single-face requests use the same pool as groups.
         with self._embedding_slots:
             futures = [pool.submit(self._arcface_embedding, image, face) for face in faces]
             try:
-                return [future.result() for future in futures]
+                # Use the wait for a one-face embedding to hash its decoded pixels.
+                frame_id = frame_fingerprint(image) if fingerprint and image.flags.c_contiguous else None
+                return [future.result() for future in futures], frame_id
             finally:
                 # Keep the batch slot until all its jobs finish, even on error.
                 wait(futures)
@@ -394,7 +470,8 @@ class FaceEngine:
         analysis, face = self._analyze(image, attendance=attendance)
         if analysis["status"] != "ready":
             raise FaceError(analysis["code"], analysis["message"])
-        return self._embed_faces(image, [face])[0], analysis
+        embeddings, _ = self._embed_faces(image, [face])
+        return embeddings[0], analysis
 
 
 class Store:
@@ -403,7 +480,9 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.parent.chmod(0o700)
         self.lock = threading.RLock()
+        self._identity_snapshot_lock = threading.Lock()
         self._identity_cache = None
+        self._connection_scope = threading.local()
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
@@ -482,25 +561,96 @@ class Store:
                 CREATE INDEX IF NOT EXISTS attendance_person_session ON attendance_records(person_id,session_id DESC);
                 -- Index session_id on attendance_records to accelerate session detail and movement join queries (~3.9x speedup)
                 CREATE INDEX IF NOT EXISTS attendance_session ON attendance_records(session_id);
-                CREATE INDEX IF NOT EXISTS attendance_session_status ON attendance_records(session_id,status);
+                CREATE INDEX IF NOT EXISTS attendance_session_status_campus ON attendance_records(session_id,status,campus_state);
+                DROP INDEX IF EXISTS attendance_session_status;
                 CREATE TABLE IF NOT EXISTS identity_revision (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
                 INSERT OR IGNORE INTO identity_revision VALUES(1,0);
+                CREATE TABLE IF NOT EXISTS identity_changes (
+                    revision INTEGER NOT NULL, person_id INTEGER NOT NULL,
+                    PRIMARY KEY (revision, person_id)
+                ) WITHOUT ROWID;
             """)
             for table in ('people','embeddings'):
-                for event in ('INSERT','UPDATE','DELETE'):
-                    db.execute(f"CREATE TRIGGER IF NOT EXISTS revision_{table}_{event.lower()} AFTER {event} ON {table} BEGIN UPDATE identity_revision SET value=value+1 WHERE id=1; END")
+                column = 'id' if table == 'people' else 'person_id'
+                for event in ('INSERT', 'UPDATE', 'DELETE'):
+                    trigger_event = 'UPDATE OF id, name' if table == 'people' and event == 'UPDATE' else event
+                    condition = ('WHEN OLD.id IS NOT NEW.id OR OLD.name IS NOT NEW.name'
+                                 if trigger_event == 'UPDATE OF id, name' else '')
+                    row = 'OLD' if event == 'DELETE' else 'NEW'
+                    log_changes = f"""INSERT INTO identity_changes (revision, person_id)
+                        SELECT value, {row}.{column} FROM identity_revision WHERE id=1;"""
+                    if event == 'UPDATE':
+                        log_changes += f"""INSERT INTO identity_changes (revision, person_id)
+                            SELECT value, OLD.{column} FROM identity_revision
+                            WHERE id=1 AND OLD.{column} IS NOT NEW.{column};"""
+                    suffix = event.lower()
+                    db.execute(f"""CREATE TRIGGER IF NOT EXISTS identity_change_{table}_{suffix}
+                        AFTER {trigger_event} ON {table} {condition}
+                        BEGIN
+                            UPDATE identity_revision SET value=value+1 WHERE id=1;
+                            {log_changes}
+                            DELETE FROM identity_changes
+                            WHERE revision <= (SELECT value-{IDENTITY_CHANGE_WINDOW}
+                                               FROM identity_revision WHERE id=1);
+                        END""")
+                    db.execute(f"DROP TRIGGER IF EXISTS revision_{table}_{suffix}")
+            db.execute("DROP TRIGGER IF EXISTS revision_people_match_update")
+            db.execute("""CREATE TABLE IF NOT EXISTS roster_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, record_id INTEGER
+            )""")
+            for event, entries in (
+                ('insert', 'SELECT NEW.session_id, NULL'),
+                ('delete', 'SELECT OLD.session_id, NULL'),
+                ('update', """SELECT NEW.session_id, CASE
+                    WHEN OLD.session_id=NEW.session_id AND OLD.id=NEW.id AND OLD.name=NEW.name
+                    THEN NEW.id END
+                    UNION ALL SELECT OLD.session_id, NULL WHERE OLD.session_id<>NEW.session_id"""),
+            ):
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS roster_change_{event}
+                    AFTER {event.upper()} ON attendance_records BEGIN
+                        INSERT INTO roster_changes(session_id,record_id) {entries};
+                        DELETE FROM roster_changes WHERE id<=last_insert_rowid()-{ROSTER_CHANGE_WINDOW};
+                    END""")
         self.path.chmod(0o600)
 
     @contextmanager
     def connect(self):
+        scope = self._connection_scope
+        db = getattr(scope, 'db', None)
+        if db is not None and not scope.busy:
+            scope.busy = True
+            try:
+                with db:
+                    yield db
+            finally:
+                scope.busy = False
+            return
+        with self._new_connection() as db, db:
+            yield db
+
+    @contextmanager
+    def _new_connection(self):
         db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys = ON")
         try:
-            with db:
-                yield db
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            yield db
         finally:
             db.close()
+
+    @contextmanager
+    def recognition_connection(self):
+        """Reuse one connection for successive queries in a camera request."""
+        scope = self._connection_scope
+        if getattr(scope, 'db', None) is not None:
+            yield
+            return
+        with self._new_connection() as db:
+            scope.db, scope.busy = db, False
+            try:
+                yield
+            finally:
+                scope.db = None
 
     def people(self):
         with self.connect() as db:
@@ -584,23 +734,80 @@ class Store:
             except sqlite3.IntegrityError as error:raise FaceError('duplicate_student_id','That student ID is already assigned.') from error
         return self.person(person_id)
 
+    def _matching_rows(self, db, person_ids=None):
+        # Read people in ID order and seek their samples, avoiding a sort of all vectors.
+        sql = """SELECT p.id,p.name,e.vector FROM people p CROSS JOIN embeddings e ON p.id=e.person_id
+                 WHERE length(e.vector)=?"""
+        params = (EMBEDDING_DIMENSION * 4,)
+        if person_ids is not None:
+            sql += ' AND p.id IN (' + ','.join('?' for _ in person_ids) + ')'
+            params += tuple(person_ids)
+        rows = db.execute(sql + ' ORDER BY p.id, e.rowid', params)
+        for person_id, samples in groupby(rows, key=itemgetter(0)):
+            first = next(samples)
+            mean = np.frombuffer(first[2], dtype=np.float32).copy()
+            count = 1
+            for count, sample in enumerate(samples, start=2):
+                mean += np.frombuffer(sample[2], dtype=np.float32)
+            mean /= count
+            yield {'id':person_id, 'name':first[1]}, mean
+
+    def _update_matching_index(self, db, old_people, old_matrix, changed_ids):
+        replacements = {person['id']:(person, mean) for person, mean in self._matching_rows(db, changed_ids)}
+        people, blocks = [], []
+        start = 0
+        for person_id in sorted(changed_ids):
+            index = bisect_left(old_people, person_id, lo=start, key=itemgetter('id'))
+            existed = index < len(old_people) and old_people[index]['id'] == person_id
+            replacement = replacements.get(person_id)
+            if not existed and replacement is None:
+                continue
+            # Copy unchanged ranges as blocks to avoid visiting each vector in Python.
+            if start < index:
+                people.extend(old_people[start:index])
+                blocks.append(old_matrix[start:index])
+            if replacement is not None:
+                person, mean = replacement
+                people.append(person)
+                blocks.append(mean.reshape(1, EMBEDDING_DIMENSION))
+            start = index + int(existed)
+        if start < len(old_people):
+            if start == 0 and not blocks:
+                return old_people, old_matrix
+            people.extend(old_people[start:])
+            blocks.append(old_matrix[start:])
+        matrix = np.concatenate(blocks) if blocks else np.empty((0, EMBEDDING_DIMENSION), dtype=np.float32)
+        return people, matrix
+
     def identity_snapshot(self):
         """Return the current revision, identities and scoring matrix."""
-        with self.lock, self.connect() as db:
+        # The WAL read transaction gives the index one consistent revision.
+        # Building it should not hold up attendance writes.
+        with self._identity_snapshot_lock, self.connect() as db:
             db.execute('BEGIN')
             revision = db.execute('SELECT value FROM identity_revision WHERE id=1').fetchone()[0]
-            if self._identity_cache is None or self._identity_cache[0] != revision:
-                rows = db.execute("SELECT p.id,p.name,e.vector FROM people p JOIN embeddings e ON p.id=e.person_id WHERE length(e.vector)=? ORDER BY p.id",
-                                  (EMBEDDING_DIMENSION * 4,)).fetchall()
-                grouped = {}
-                for row in rows:
-                    grouped.setdefault(row['id'], {'name':row['name'],'vectors':[]})['vectors'].append(np.frombuffer(row['vector'],dtype=np.float32))
-                people = [{'id':person_id,'name':person['name']} for person_id,person in grouped.items()]
+            cached = self._identity_cache
+            if cached is not None and cached[0] == revision:
+                return cached
+            updated = None
+            if cached is not None and 0 < revision - cached[0] <= IDENTITY_CHANGE_WINDOW:
+                changes = db.execute('SELECT revision, person_id FROM identity_changes WHERE revision>? AND revision<=?',
+                                     (cached[0], revision)).fetchall()
+                # A gap can come from an older writer or a restored database.
+                if len({change[0] for change in changes}) == revision - cached[0]:
+                    changed_ids = {change[1] for change in changes}
+                    updated = self._update_matching_index(db, cached[1], cached[2], changed_ids)
+            if updated is None:
+                people, means = [], []
+                for person, mean in self._matching_rows(db):
+                    people.append(person)
+                    means.append(mean)
                 # Unnormalized means preserve the existing average sample similarity.
-                # Use float32 matrix operations to leverage SIMD vectorization and cut cache memory in half.
-                matrix = np.asarray([np.mean(person['vectors'],axis=0,dtype=np.float32) for person in grouped.values()],dtype=np.float32).reshape((-1,EMBEDDING_DIMENSION))
-                matrix.setflags(write=False)
-                self._identity_cache = (revision, people, matrix)
+                matrix = np.asarray(means, dtype=np.float32).reshape((-1, EMBEDDING_DIMENSION))
+            else:
+                people, matrix = updated
+            matrix.setflags(write=False)
+            self._identity_cache = (revision, people, matrix)
             return self._identity_cache
 
     def candidates_batch(self, embeddings, top_two=False):

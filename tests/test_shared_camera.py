@@ -105,3 +105,24 @@ def test_reclaim_does_not_rearm_a_finished_session(setup, image, expired):
     room.publish(viewer, jpeg)
     assert room.ready and room.resumed
     assert not room.running and not room.armed
+
+
+def test_preview_subscription_and_live_frame_pacing(setup,image):
+    _,_,_,room,clock,source,viewer,jpeg=room_fixture(setup,image)
+    idle=room.connect(preview=False)
+    room.command(source,{'type':'claim'})
+    assert room.snapshot(source)['viewers']==1
+    room.command(viewer,{'type':'subscribe_preview','enabled':False})
+    assert room.snapshot(source)['viewers']==0
+    room.command(idle,{'type':'subscribe_preview','enabled':True})
+    assert room.snapshot(source)['viewers']==1
+    room.publish(source,jpeg)
+    first=room.latest()[0]
+    clock[0]+=.01
+    room.publish(source,jpeg)
+    assert room.latest()[0]==first
+    clock[0]+=.04
+    room.publish(source,jpeg)
+    assert room.latest()[0]==first+1
+    room.disconnect(idle)
+    assert room.snapshot(source)['viewers']==0

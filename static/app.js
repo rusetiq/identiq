@@ -105,17 +105,32 @@ function compactFrameForm(data) {
   }
   return form;
 }
-function apiFrame(path, data, signal) { return api(path, 'POST', data, signal, false, true); }
-async function api(path, method = "GET", data, signal, refreshed = false, frameUpload = false) {
+function apiFrame(path, data, signal, onScan) { return api(path, 'POST', data, signal, false, true, onScan); }
+async function api(path, method = "GET", data, signal, refreshed = false, frameUpload = false, onScan) {
   try {
-    const body = await window.IdentiqNetwork.request(path, { method, body: frameUpload ? compactFrameForm(data) : data, formData: frameUpload, signal, headers: { "X-Local-Token": token }, timeoutMs: path.startsWith("/api/enroll") ? 60000 : 10000 });
+    const headers = { "X-Local-Token": token };
+    let upload = data;
+    if (frameUpload && data.image instanceof Blob && !data.images) {
+      const { image, ...metadata } = data;
+      upload = image;
+      headers['Content-Type'] = 'image/jpeg';
+      headers['X-Identiq-Frame'] = JSON.stringify(metadata);
+    } else if (frameUpload && onScan && data.images?.every(image => image instanceof Blob)) {
+      const { images, ...metadata } = data;
+      upload = new Blob(images);
+      headers['Content-Type'] = 'application/vnd.identiq.jpeg-burst';
+      headers['X-Identiq-Frame'] = JSON.stringify({...metadata, image_sizes: images.map(image => image.size)});
+    } else if (frameUpload) {
+      upload = compactFrameForm(data);
+    }
+    const body = await window.IdentiqNetwork.request(path, { method, body: upload, rawBody: frameUpload, signal, onScan, headers, timeoutMs: path.startsWith("/api/enroll") ? 60000 : 10000 });
     connectionStatus('api', false); return body;
   } catch (error) {
     if (error.status === 401) { expiredSession(); throw error; }
     if (error.status === 403 && error.code === 'invalid_token' && !refreshed) {
       await refreshClientToken();
       if (signal?.aborted) throw Object.assign(new Error('Scan cancelled.'), { code: 'cancelled' });
-      return api(path, method, data, signal, true, frameUpload);
+      return api(path, method, data, signal, true, frameUpload, onScan);
     }
     if (transientError(error)) connectionStatus('api', true);
     throw error;
@@ -126,17 +141,32 @@ function updateCaptureControl() {
   $("capture").disabled = !state.stream || !state.ready || state.enrolling || liveTracker.readyStreak < 2 || !$("enroll-person").value;
 }
 
+let rosterButtonsBusy = false, rosterSelectsBusy = false;
+function updateRosterControls() {
+  const buttonsBusy = !!state.attendanceBusy;
+  const selectsBusy = buttonsBusy || !!state.enrolling;
+  if (buttonsBusy !== rosterButtonsBusy) {
+    rosterButtonsBusy = buttonsBusy;
+    document.querySelectorAll('#attendance-roster button').forEach(button => {
+      button.disabled = buttonsBusy || button.dataset.unavailable === 'true';
+    });
+  }
+  if (selectsBusy !== rosterSelectsBusy) {
+    rosterSelectsBusy = selectsBusy;
+    document.querySelectorAll('#attendance-roster select').forEach(select => { select.disabled = selectsBusy; });
+  }
+}
+
 function updateControls() {
   $("attendance-flow").disabled = $("fullscreen-flow").disabled = state.enrolling || state.attendanceBusy;
   $("fullscreen-flow").value = $("attendance-flow").value = state.movementMode;
   $("direction-settings").hidden = state.movementMode !== "automatic";
   $("movement-instructions").textContent = state.movementMode === "automatic" ? "Keep your face clear while crossing the line. Movement requires a confirmed identity and a clear crossing." : state.movementMode === "check_out" ? "Exit camera mode: confirm your face across fresh frames to check out after a recorded arrival." : "Entry camera mode: a clear, high-confidence match can check you in immediately. Hold still if more frames are needed.";
-  document.querySelectorAll('#attendance-roster button').forEach(button => button.disabled = state.attendanceBusy || button.dataset.unavailable === 'true');
+  updateRosterControls();
   $("delete-attendance").disabled = state.attendanceBusy || state.enrolling || !state.attendanceSessionCount;
   $("fullscreen-scan").hidden = state.mode !== "attendance" || !state.activeAttendance;
   $("fullscreen-scan").disabled = state.attendanceBusy || state.enrolling || !state.stream || !state.ready;
   $("fullscreen-scan").textContent = state.scanning && state.scanSessionId ? "Pause attendance scan" : "Start movement scan";
-  document.querySelectorAll("#attendance-roster select").forEach(select => { select.disabled = state.attendanceBusy || state.enrolling; });
   $("start-session").disabled = state.attendanceBusy || state.enrolling || !!state.activeAttendance || !state.people.length;
   $("session-name").disabled = state.attendanceBusy || !!state.activeAttendance;
   $("attendance-scan").disabled = state.attendanceBusy || state.enrolling || !state.stream || !state.ready || !state.activeAttendance;
@@ -165,12 +195,15 @@ function updateControls() {
 
 function result(title, detail, kind = "", score = null) {
   for (const prefix of ["result", "attendance-result"]) {
-    $(prefix).className = `result ${kind}`;
-    $(`${prefix}-title`).textContent = title;
-    $(`${prefix}-detail`).textContent = detail;
-    $(`${prefix}-icon`).textContent = kind === "matched" ? "✓" : kind === "warning" ? "!" : "⌁";
+    const panel = $(prefix), heading = $(`${prefix}-title`), description = $(`${prefix}-detail`), icon = $(`${prefix}-icon`);
+    const classes = `result ${kind}`, symbol = kind === "matched" ? "✓" : kind === "warning" ? "!" : "⌁";
+    if (panel.className !== classes) panel.className = classes;
+    if (heading.textContent !== title) heading.textContent = title;
+    if (description.textContent !== detail) description.textContent = detail;
+    if (icon.textContent !== symbol) icon.textContent = symbol;
   }
-  $("score-row").hidden = score === null;
+  const scoreRow = $("score-row");
+  if (scoreRow.hidden !== (score === null)) scoreRow.hidden = score === null;
   if (score !== null) $("score-value").textContent = `${score.toFixed(3)}${Number.isFinite(state.matchThreshold) ? ` / threshold ${state.matchThreshold.toFixed(3)}` : ''}`;
 }
 
@@ -185,11 +218,21 @@ function drawBox(box, matched, name) {
   showCameraNames(name ? [{ name, detail: matched ? "Verified" : "Confirming match", matched }] : []);
 }
 
-function frame(canvas = captureCanvas, maxSide = 960, jpegQuality = .86, binary = false) {
+function frame(canvas = captureCanvas, maxSide = 960, jpegQuality = .86, binary = false, encoder = null, cameraFrame = null) {
   const video = $("video");
-  if (!state.stream || !video.videoWidth || video.readyState < 2) throw new Error("The camera is not ready yet.");
-  const ratio = Math.min(1, maxSide / video.videoWidth, maxSide / video.videoHeight);
-  const width = Math.round(video.videoWidth * ratio), height = Math.round(video.videoHeight * ratio);
+  if (!state.stream || !cameraFrame && (!video.videoWidth || video.readyState < 2)) throw new Error("The camera is not ready yet.");
+  const source = cameraFrame || video;
+  const sourceWidth = cameraFrame?.displayWidth || video.videoWidth;
+  const sourceHeight = cameraFrame?.displayHeight || video.videoHeight;
+  const ratio = Math.min(1, maxSide / sourceWidth, maxSide / sourceHeight);
+  const width = Math.round(sourceWidth * ratio), height = Math.round(sourceHeight * ratio);
+  if (binary && encoder) {
+    return encoder(source, width, height, jpegQuality, () => encodeCanvasFrame(canvas, source, width, height, jpegQuality, true));
+  }
+  return encodeCanvasFrame(canvas, source, width, height, jpegQuality, binary);
+}
+
+function encodeCanvasFrame(canvas, video, width, height, jpegQuality, binary) {
   if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
   canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
   if (binary && typeof canvas.toBlob === 'function') {
@@ -386,39 +429,86 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
   let failures = 0;
   const attendancePayload = (image, captureAgeMs) => ({ image, capture_age_ms: captureAgeMs, person_id: null, ...sharedContext, attendance_session_id: attendanceSessionId, scanner_id: scannerId, attendance_action: state.movementMode, crossing_axis: $("crossing-axis").value, entry_direction: $("entry-direction").value });
   // Retain camera detail for smaller faces; frame() never upscales the source.
-  const captureSize = window.IdentiqScan.captureSize();
+  const rapidCheckIn = !!attendanceSessionId && state.attendanceCaptureIntervalMs === 17 && state.movementMode === 'check_in';
+  const jpegEncoder = rapidCheckIn ? window.IdentiqScan.adaptiveJpeg(scanAbort.signal) : null;
+  const captureSize = window.IdentiqScan.captureSize(rapidCheckIn);
   // Capture while inference runs so a walking person can still be confirmed.
   // Keep a small, chronological, in-memory buffer and discard old images.
   const pendingFrames = window.IdentiqScan.faceBuffer(); let lastCapturedAt = -Infinity;
-  const frameClock = window.IdentiqScan.frameClock($('video'), scanAbort.signal);
-  const captureFresh = () => {
-    const capturedAt = performance.now();
-    const maxSide = captureSize.next(capturedAt);
-    const image = frame(captureCanvas, maxSide, captureSize.jpegQuality(), true);
+  const uploadBudget = window.IdentiqScan.uploadBudget();
+  const video = $('video');
+  const frameClock = window.IdentiqScan.frameClock(video, scanAbort.signal, attendanceSessionId ? bufferFrame : null);
+  const maxCaptureAgeMs = 1500;
+  let lastVideoTime = -1;
+  let lastMediaTime, lastCameraTimestamp;
+  const cameraFrames = rapidCheckIn && window.IdentiqScan.cameraFrames(state.stream.getVideoTracks?.()[0], scanAbort.signal,
+    () => bufferFrame(undefined, 'track'));
+  let compactCanvas;
+  const isNewFrame = (mediaTime, videoTime = video.currentTime) => {
+    const cameraFrame = cameraFrames && cameraFrames.current(performance.now());
+    if (cameraFrame) return cameraFrame.timestamp !== lastCameraTimestamp;
+    return Number.isFinite(mediaTime)
+      ? mediaTime !== lastMediaTime : !Number.isFinite(videoTime) || videoTime !== lastVideoTime;
+  };
+  const captureFresh = mediaTime => {
+    const now = performance.now();
+    const cameraFrame = cameraFrames && cameraFrames.current(now);
+    const capturedAt = cameraFrame ? cameraFrames.arrivedAt : now;
+    const maxSide = captureSize.next(capturedAt, video, cameraFrame);
+    // Preserve the full-size backing buffer when capture briefly goes compact.
+    const canvas = maxSide < 1920 && Math.max(video.videoWidth, video.videoHeight) > maxSide
+      ? (compactCanvas ??= document.createElement('canvas')) : captureCanvas;
+    const jpeg = frame(canvas, maxSide, captureSize.jpegQuality(), true, jpegEncoder, cameraFrame);
+    const image = attendanceSessionId && jpeg instanceof Promise ? new Promise((resolve, reject) => {
+      // A stalled encoder must not hold up the scan beyond the server's
+      // capture-age limit. Abort also releases an outstanding encode wait.
+      const finish = (callback, value) => {
+        clearTimeout(timer);
+        scanAbort.signal.removeEventListener('abort', expire);
+        callback(value);
+      };
+      const expire = () => finish(resolve, undefined);
+      const timer = setTimeout(expire, Math.max(0, capturedAt + maxCaptureAgeMs - performance.now()));
+      scanAbort.signal.addEventListener('abort', expire, {once:true});
+      jpeg.then(data => finish(resolve, data), error => finish(reject, error));
+    }) : jpeg;
     frameClock?.captured();
     lastCapturedAt = capturedAt;
-    return {image, capturedAt, maxSide};
+    lastVideoTime = video.currentTime;
+    if (cameraFrame) lastCameraTimestamp = cameraFrame.timestamp;
+    if (Number.isFinite(mediaTime)) lastMediaTime = mediaTime;
+    return {image, capturedAt, maxSide, enteredScene:captureSize.enteredScene};
   };
-  let bufferEncoding = false;
-  let lastVideoTime = -1;
+  let bufferEncodings = 0;
   const captureIntervalMs = state.attendanceCaptureIntervalMs || 205;
-  const bufferTimer = attendanceSessionId ? setInterval(async () => {
-    if (bufferEncoding || !state.scanning || generation !== state.generation || !state.stream || connectionIssues.has('api')) return;
-    const now = performance.now();
-    if (now - lastCapturedAt < captureIntervalMs - Math.min(15, captureIntervalMs / 4)) return;
-    const videoTime = $("video").currentTime;
-    if (Number.isFinite(videoTime) && videoTime === lastVideoTime) return;
-    lastVideoTime = videoTime;
+  async function bufferFrame(mediaTime, origin = 'display') {
+    if (!state.scanning || generation !== state.generation || !state.stream || connectionIssues.has('api')) return;
+    const sinceCapture = performance.now() - lastCapturedAt;
+    const late = rapidCheckIn && sinceCapture >= captureIntervalMs * 2;
+    if (bufferEncodings >= (late ? 2 : 1)) return;
+    if (sinceCapture < captureIntervalMs - Math.min(15, captureIntervalMs / 4)) return;
+    const videoTime = video.currentTime;
+    if (!isNewFrame(mediaTime, videoTime)) return;
+    if (origin === 'timer' && (!late || !Number.isFinite(videoTime))) return;
     try {
-      const captured = captureFresh();
+      const captured = captureFresh(mediaTime);
+      captured.encoding = captured.image instanceof Promise;
       pendingFrames.push(captured);
-      if (captured.image instanceof Promise) {
-        bufferEncoding = true;
-        await captured.image;
+      if (origin !== 'display') frameClock?.buffered();
+      if (captured.encoding) {
+        bufferEncodings++;
+        try {
+          captured.image = await captured.image;
+        } finally {
+          captured.encoding = false;
+          bufferEncodings--;
+        }
       }
     } catch (error) { }
-    finally { bufferEncoding = false; }
-  }, captureIntervalMs) : null;
+  }
+  // Some browsers advance the video without delivering a timely frame callback.
+  const bufferTimer = attendanceSessionId && (!frameClock || rapidCheckIn)
+    ? setInterval(frameClock ? () => bufferFrame(undefined, 'timer') : bufferFrame, captureIntervalMs) : null;
   const offlineTimer = attendanceSessionId && !sharedExecution ? setInterval(async () => {
     if (!connectionIssues.has('api')) return;
     try {
@@ -431,6 +521,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
   if (attendanceSessionId) $("attendance-scan").textContent = "Pause attendance scan";
   $("feed-label").textContent = attendanceSessionId ? "TAKING ATTENDANCE" : "RECOGNIZING";
   updateControls();
+  let deferredFrame = null;
   try {
     while (state.scanning && generation === state.generation && state.stream) {
       let recognitionPayload = null;
@@ -438,28 +529,53 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
       let nextScanDelay = attendanceSessionId ? 40 : 100;
       try {
         const selected = $("person-select").value;
-        let captured;
-        if (attendanceSessionId) captured = pendingFrames.take(performance.now());
+        let captured = deferredFrame && performance.now() - deferredFrame.capturedAt <= maxCaptureAgeMs ? deferredFrame : null;
+        deferredFrame = null;
+        if (attendanceSessionId && !captured) captured = pendingFrames.take(performance.now());
         if (!captured) {
-          await frameClock?.ready();
+          const mediaTime = await frameClock?.ready();
           if (!state.scanning || generation !== state.generation) break;
-          captured = pendingFrames.take(performance.now()) || captureFresh();
+          captured = pendingFrames.take(performance.now());
+          // A notification can arrive after a timer capture or with the same
+          // media timestamp. Wait for another frame before encoding again.
+          if (!captured && frameClock && !isNewFrame(mediaTime)) {
+            frameClock.captured();
+            continue;
+          }
+          captured ??= captureFresh(mediaTime);
         }
         capturedAt = captured.capturedAt;
         const dequeueAt = performance.now();
         const captures = [captured];
         if (attendanceSessionId) {
-          while (captures.length < 3) {
-            const next = pendingFrames.take(dequeueAt);
+          // Give the first full-detail frame of a walk-by the CPU before
+          // submitting later frames. Those remain queued for confirmation.
+          while (captures.length < 3 && !(rapidCheckIn && captures.at(-1).enteredScene)) {
+            const next = pendingFrames.take(dequeueAt, true);
             if (!next) break;
+            if (rapidCheckIn && !uploadBudget.allows(captures.map(item => item.image), next.image)) {
+              deferredFrame = next;
+              break;
+            }
             captures.push(next);
           }
         }
         const images = await Promise.all(captures.map(frame => frame.image));
         if (!state.scanning || generation !== state.generation) break;
+        const requestStarted = performance.now();
+        if (attendanceSessionId) {
+          for (let index = captures.length - 1; index >= 0; index--) {
+            if (images[index] === undefined || requestStarted - captures[index].capturedAt > maxCaptureAgeMs) {
+              captures.splice(index, 1);
+              images.splice(index, 1);
+            }
+          }
+          if (!captures.length) continue;
+          captured = captures[0];
+          capturedAt = captured.capturedAt;
+        }
         if (images.some(image => !image)) throw Object.assign(new Error('The camera could not capture a frame.'), { code: 'quality' });
         const image = images[0];
-        const requestStarted = performance.now();
         const captureAge = frame => Math.max(0, requestStarted - frame.capturedAt);
         recognitionPayload = attendanceSessionId ? attendancePayload(image, captureAge(captured)) : { image, person_id: selected ? Number(selected) : null };
         let upload = recognitionPayload;
@@ -467,25 +583,39 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
           const { image, capture_age_ms, ...metadata } = recognitionPayload;
           upload = { ...metadata, images, capture_ages_ms: captures.map(captureAge) };
         }
-        const response = await apiFrame(group ? "/api/recognize/group" : "/api/recognize", upload, scanAbort.signal);
+        let rendered = 0;
+        const renderScan = async (scan, index) => {
+          if (!state.scanning || generation !== state.generation || !captures[index]) return;
+          const frame = captures[index];
+          liveTracker.accept(scan, images[index], frame.capturedAt, false);
+          await showGroupResults(scan, groupStreaks, attendanceSessionId, frame.capturedAt);
+        };
+        let onScan;
+        if (captures.length > 1 && rapidCheckIn) {
+          onScan = async (scan, index) => {
+            recognitionPayload = null;
+            await renderScan(scan, index);
+            rendered++;
+          };
+        }
+        const response = await apiFrame(group ? "/api/recognize/group" : "/api/recognize", upload, scanAbort.signal, onScan);
         if (!state.scanning || generation !== state.generation) break;
         const scans = response.scans || [response];
         const data = scans.at(-1);
+        if (attendanceSessionId) uploadBudget.observe(data.upload_ms, images);
         captureSize.observe(data, $("video"), captures.at(-1).maxSide, scans.length);
         window.IdentiqScan?.record(data, performance.now() - requestStarted);
         nextScanDelay = window.IdentiqScan?.delay(data, !!attendanceSessionId, performance.now() - captures.at(-1).capturedAt, !!frameClock) ?? nextScanDelay;
         state.matchThreshold = data.threshold;
         failures = 0;
         if (group) {
-          for (const [index, scan] of scans.entries()) {
+          for (let index = rendered; index < scans.length; index++) {
             if (!state.scanning || generation !== state.generation) break;
-            const frame = captures[index];
-            liveTracker.accept(scan, images[index], frame.capturedAt, false);
-            await showGroupResults(scan, groupStreaks, attendanceSessionId, frame.capturedAt);
+            await renderScan(scans[index], index);
           }
           if (!state.scanning || generation !== state.generation) break;
           if (attendanceSessionId) pendingFrames.accept(data.faces, performance.now());
-          const delay = attendanceSessionId && pendingFrames.has(performance.now()) ? 0 : nextScanDelay;
+          const delay = attendanceSessionId && (deferredFrame || pendingFrames.has(performance.now())) ? 0 : nextScanDelay;
           if (delay) await sleep(delay);
           continue;
         }
@@ -506,12 +636,13 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         }
       } catch (error) {
         if (!state.scanning || generation !== state.generation) break;
+        deferredFrame = null;
         pendingFrames.clear();
         captureSize.reset();
         if (transientError(error)) {
           if (attendanceSessionId && recognitionPayload && !sharedExecution) {
             recognitionPayload.capture_age_ms = Math.max(0, performance.now() - capturedAt);
-            const saved = recognitionPayload.capture_age_ms <= 1500 && await saveOfflineAttendance(recognitionPayload);
+            const saved = recognitionPayload.capture_age_ms <= maxCaptureAgeMs && await saveOfflineAttendance(recognitionPayload);
             if (saved) result('Offline capture held briefly', 'Expired frames will be discarded if the connection does not return in time.');
           }
           clearBox(); groupStreaks.clear(); result('Reconnecting…', 'Scan remains enabled. Waiting for the server.');
@@ -529,6 +660,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
       if (nextScanDelay) await sleep(nextScanDelay);
     }
   } finally {
+    scanAbort.abort();
     frameClock?.close();
     if (bufferTimer) clearInterval(bufferTimer);
     if (offlineTimer) clearInterval(offlineTimer);
@@ -537,7 +669,6 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
 }
 
 async function showGroupResults(data, streaks, sessionId, capturedAt) {
-  const holder = $("scan-face-results"); holder.replaceChildren(); holder.hidden = true;
   const seen = new Set(data.faces.filter(face => face.status === 'matched').map(face => face.person.id));
   for (const id of streaks.keys()) if (!seen.has(id)) streaks.delete(id);
   let confirmed = 0, confirming = 0; const newlyPresent = [], alreadyPresent = [], provisional = [], highlights = [], cameraNames = [];
@@ -583,17 +714,15 @@ async function showGroupResults(data, streaks, sessionId, capturedAt) {
         : movement?.status === 'confirming' ? detail : movement?.message || detail;
       logLines.push(face.person ? `${face.person.name} · ${outcome}` : name);
     }
-    const row = document.createElement('div'); row.className = `scan-face-row ${matched ? 'confirmed' : face.status === 'matched' ? 'confirming' : 'warning'}`;
-    const title = document.createElement('strong'); title.textContent = name; const text = document.createElement('span'); text.textContent = detail;
-    cameraNames.push({ id: face.person?.id, name, detail, matched });
-    row.append(title, text); holder.append(row); highlights.push({ box: face.box, matched, status: face.status, label: name });
+    cameraNames.push({ id: face.person?.id, name, detail, matched, status: face.status });
+    highlights.push({ box: face.box, matched, status: face.status, label: name });
   }
   if (sessionId) walkbyLog.record(capturedAt, logLines, newlyPresent.length > 0);
-  holder.hidden = !holder.children.length;
+  renderFaceRows($("scan-face-results"), cameraNames,
+    person => `scan-face-row ${person.matched ? 'confirmed' : person.status === 'matched' ? 'confirming' : 'warning'}`);
   showCameraNames(cameraNames, sessionId);
   liveTracker.highlightGroup(highlights);
-  const visible = holder.children.length;
-  result(visible ? `${confirmed} ${sessionId ? 'confirmed' : 'recognized'}` : 'Ready for the next person', visible ? `${confirming} confirming · ${visible - confirmed - confirming} need review` : state.movementMode === 'automatic' ? 'Waiting for an enrolled person to cross the line.' : 'Waiting for an enrolled person.', confirmed ? 'matched' : '');
+  const visible = cameraNames.length;
   if (newlyPresent.length || alreadyPresent.length) {
     showGroupResults.lastPass = {
       sessionId, at: performance.now(),
@@ -614,7 +743,34 @@ async function showGroupResults(data, streaks, sessionId, capturedAt) {
   if (sessionId && (!visible || newlyPresent.length || alreadyPresent.length) &&
       lastPass?.sessionId === sessionId && performance.now() - lastPass.at < 5000)
     result(lastPass.text, lastPass.detail, lastPass.incomplete ? 'warning' : 'matched');
-  if (newlyPresent.length) { toast(newlyPresent.join(', ')); refreshAttendance(sessionId).catch(error => { if (!transientError(error)) toast(error.message); }); }
+  else
+    result(visible ? `${confirmed} ${sessionId ? 'confirmed' : 'recognized'}` : 'Ready for the next person', visible ? `${confirming} confirming · ${visible - confirmed - confirming} need review` : state.movementMode === 'automatic' ? 'Waiting for an enrolled person to cross the line.' : 'Waiting for an enrolled person.', confirmed ? 'matched' : '');
+  if (newlyPresent.length) {
+    toast(newlyPresent.join(', '));
+    const room = window.sharedRoom;
+    // The server's shared-camera update refreshes this roster.
+    const sharedRoster = room?.connected && room.source && state.viewedAttendance?.id === sessionId;
+    if (!sharedRoster) refreshAttendance(sessionId).catch(error => { if (!transientError(error)) toast(error.message); });
+  }
+}
+
+function renderFaceRows(holder, people, rowClass) {
+  // Face boxes move every frame, but their result labels often stay the same.
+  if (holder.hidden !== !people.length) holder.hidden = !people.length;
+  if (holder.children.length === people.length && people.every((person, index) => {
+    const row = holder.children[index];
+    return row.className === rowClass(person) && row.children.length === 2 && row.children[0].textContent === person.name &&
+      row.children[1].textContent === (person.detail ?? '');
+  })) return;
+  holder.replaceChildren(...people.map(person => {
+    const row = document.createElement('div');
+    row.className = rowClass(person);
+    const name = document.createElement('strong'), detail = document.createElement('span');
+    name.textContent = person.name;
+    detail.textContent = person.detail;
+    row.append(name, detail);
+    return row;
+  }));
 }
 
 async function enroll(event) {
@@ -686,10 +842,9 @@ function showCameraNames(people, sessionId = null) {
     for (const [id, item] of recentCheckIns) if (now - item.time > 3000) recentCheckIns.delete(id);
     for (const person of people) if (person.matched) recentCheckIns.set(person.id, { ...person, time: now });
     const current = new Set(people.map(person => person.id));
-    people = [...people, ...Array.from(recentCheckIns.values()).filter(person => !current.has(person.id)).map(person => ({ ...person, detail: person.detail }))];
+    people = [...people, ...Array.from(recentCheckIns.values()).filter(person => !current.has(person.id))];
   }
-  const holder = $("camera-names"); holder.replaceChildren(); holder.hidden = !people.length;
-  for (const person of people) { const badge = document.createElement('div'); badge.className = `camera-name ${person.matched ? 'confirmed' : 'review'}`; const name = document.createElement('strong'), detail = document.createElement('span'); name.textContent = person.name; detail.textContent = person.detail; badge.append(name, detail); holder.append(badge); }
+  renderFaceRows($("camera-names"), people, person => `camera-name ${person.matched ? 'confirmed' : 'review'}`);
 }
 let nativeCameraFullscreen = false;
 function cameraFullscreenElement() { return document.fullscreenElement || document.webkitFullscreenElement; }
@@ -839,25 +994,53 @@ $("iphone-form").onsubmit = async event => {
 $("cancel-capture").onclick = () => { cancelEnrollment = true; };
 $("show-mesh").onchange = () => liveTracker.render();
 
-let attendanceRequest = 0, attendanceSignature = '', attendancePolling = false;
+let attendanceRequest = 0, attendanceSignature = '', historySignature = '', rosterSignature = '', attendancePolling = false;
+function mergeAttendanceRoster(previous, snapshot) {
+  if (!snapshot?.roster_changes) return snapshot;
+  const { roster_changes, movement_changes, ...detail } = snapshot;
+  const changes = new Map(roster_changes.map(person => [person.id, person]));
+  const roster = changes.size ? previous.roster.map(person => changes.get(person.id) ?? person) : previous.roster;
+  if (movement_changes) {
+    detail.movements = movement_changes.length ? [...movement_changes, ...previous.movements].slice(0, 200) : previous.movements;
+  }
+  return { ...detail, roster };
+}
+
 async function refreshAttendance(preferredId = null) {
   const requestId = ++attendanceRequest;
-  const viewedId = preferredId ?? state.viewedAttendance?.id;
-  const { sessions, session: detail } = await api('/api/attendance/overview?history=compact' + (viewedId ? `&session_id=${viewedId}` : ''));
+  const previous = state.viewedAttendance;
+  const viewedId = preferredId ?? previous?.id;
+  const base = previous?.id === viewedId ? previous?.roster_revision ?? '' : '';
+  const latestMovement = previous?.movements?.[0]?.id ?? 0;
+  const movementQuery = base && Number.isSafeInteger(latestMovement) ? `&movement_after=${latestMovement}` : '';
+  const { sessions, session } = await api('/api/attendance/overview?history=compact&roster_base=' +
+    encodeURIComponent(base) + (viewedId ? `&session_id=${viewedId}` : '') + movementQuery);
   if (requestId !== attendanceRequest) return;
+  const detail = mergeAttendanceRoster(previous, session);
   state.attendanceSessionCount = sessions.length;
   state.activeAttendance = sessions.find(session => session.status === 'active') || null;
-  const signature = JSON.stringify({ sessions, detail });
-  if (signature === attendanceSignature) { updateControls(); return; }
-  attendanceSignature = signature;
+  const comparable = detail && { ...detail, roster: undefined, roster_revision: undefined };
+  const signature = JSON.stringify(comparable);
+  const nextHistorySignature = JSON.stringify(sessions);
+  const sameHistory = nextHistorySignature === historySignature;
+  const changes = session?.roster_changes;
+  const nextRosterSignature = changes ? null : JSON.stringify(detail?.roster);
+  const sameRoster = changes ? !changes.length : nextRosterSignature === rosterSignature;
+  rosterSignature = nextRosterSignature;
   state.viewedAttendance = detail;
-  $('session-history').replaceChildren();
-  if (!sessions.length) $('session-history').add(new Option('No sessions yet', ''));
-  for (const session of sessions) {
-    const date = new Date(session.started_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    $('session-history').add(new Option(`${session.name} · ${date} · ${session.status === 'active' ? 'In progress' : 'Ended'}`, session.id));
+  if (signature === attendanceSignature && sameHistory && sameRoster) { updateControls(); return; }
+  attendanceSignature = signature;
+  const history = $('session-history');
+  if (!sameHistory) {
+    historySignature = nextHistorySignature;
+    history.replaceChildren();
+    if (!sessions.length) history.add(new Option('No sessions yet', ''));
+    for (const item of sessions) {
+      const date = new Date(item.started_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      history.add(new Option(`${item.name} · ${date} · ${item.status === 'active' ? 'In progress' : 'Ended'}`, item.id));
+    }
   }
-  if (detail) $('session-history').value = String(detail.id);
+  if (detail && history.value !== String(detail.id)) history.value = String(detail.id);
   $('session-form').hidden = !!state.activeAttendance;
   $('active-session').hidden = !state.activeAttendance;
   $('active-session-name').textContent = state.activeAttendance?.name || '';
@@ -867,7 +1050,7 @@ async function refreshAttendance(preferredId = null) {
   $('roster-tools').hidden = $('campus-counts').hidden = $('movement-log').hidden = !detail;
   if (detail) { $('count-on-campus').textContent = detail.movement_counts.on_campus; $('count-checked-out').textContent = detail.movement_counts.checked_out; $('count-location-unknown').textContent = detail.movement_counts.unknown; }
   renderMovementLog(detail);
-  renderRoster(detail);
+  renderRoster(detail, changes);
 }
 
 const rosterTime = new Intl.DateTimeFormat(undefined, {hour:'2-digit', minute:'2-digit', second:'2-digit'});
@@ -879,6 +1062,7 @@ function rosterRow(session, person) {
   const status = document.createElement('td'); const select = document.createElement('select'); select.className = person.status; select.setAttribute('aria-label', `Attendance for ${person.name}`);
   for (const [value, label] of [['present', 'Present'], ['absent', 'Absent'], ...(session.status === 'active' ? [['pending', 'Not seen yet']] : [])]) select.add(new Option(label, value));
   select.value = person.status;
+  select.disabled = state.attendanceBusy || state.enrolling;
   select.onchange = () => {
     const requested = select.value;
     select.value = person.status;
@@ -890,12 +1074,21 @@ function rosterRow(session, person) {
   const last = document.createElement('td'); last.className = 'attendance-time'; last.textContent = seen(person.checked_out_at);
   const campus = document.createElement('td'); campus.textContent = ({ on_campus: 'Checked in', checked_out: 'Checked out', unknown: 'Not recorded', not_arrived: 'Not arrived' })[person.campus_state];
   const actions = document.createElement('td'); actions.className = 'movement-actions';
-  for (const [action, label] of [['check_in', 'Check in'], ['check_out', 'Check out']]) { const button = document.createElement('button'); button.className = 'text-button'; button.textContent = label; button.setAttribute('aria-label', `${label} ${person.name}`); button.dataset.unavailable = String(session.status !== 'active' || (action === 'check_in' ? person.campus_state === 'on_campus' : person.campus_state !== 'on_campus')); button.disabled = button.dataset.unavailable === 'true'; button.onclick = () => askStaffMovement(session, person, action); actions.append(button); }
+  for (const [action, label] of [['check_in', 'Check in'], ['check_out', 'Check out']]) { const button = document.createElement('button'); button.className = 'text-button'; button.textContent = label; button.setAttribute('aria-label', `${label} ${person.name}`); button.dataset.unavailable = String(session.status !== 'active' || (action === 'check_in' ? person.campus_state === 'on_campus' : person.campus_state !== 'on_campus')); button.disabled = state.attendanceBusy || button.dataset.unavailable === 'true'; button.onclick = () => askStaffMovement(session, person, action); actions.append(button); }
   row.append(name, status, first, last, campus, actions);
   return row;
 }
 
-function renderRoster(detail = state.viewedAttendance) {
+function refreshRosterRow(session, person, row) {
+  const signature = JSON.stringify([session.name, session.status, person]);
+  if (row?.rosterSignature === signature) return row;
+  const replacement = rosterRow(session, person);
+  replacement.rosterSignature = signature;
+  row?.replaceWith(replacement);
+  return replacement;
+}
+
+function renderRoster(detail = state.viewedAttendance, changes) {
   const holder = $('attendance-roster');
   if (!detail) {
     holder.replaceChildren();
@@ -913,25 +1106,37 @@ function renderRoster(detail = state.viewedAttendance) {
       holder.replaceChildren(table);
     }
     const query = $('roster-search').value.trim().toLocaleLowerCase(), filter = $('roster-filter').value;
+    const session = {id: detail.id, name: detail.name, status: detail.status};
+    if (changes && !query && !filter && body.rosterRows?.size === detail.roster.length &&
+        body.rosterSession?.name === session.name && body.rosterSession?.status === session.status &&
+        changes.every(person => body.rosterRows.has(String(person.id)))) {
+      for (const person of changes) {
+        const id = String(person.id);
+        body.rosterRows.set(id, refreshRosterRow(session, person, body.rosterRows.get(id)));
+      }
+      updateControls();
+      return;
+    }
     const visible = detail.roster.filter(person => (!query || [person.name, person.student_id, person.employee_code, person.class_name, person.academic_year].join(' ').toLocaleLowerCase().includes(query)) && (!filter || person.status === filter));
     $('roster-matches').textContent = `${visible.length} of ${detail.roster.length} people`;
-    const session = {id: detail.id, name: detail.name, status: detail.status};
     const previous = new Map(Array.from(body.rows, row => [row.dataset.recordId, row]));
     const visibleIds = new Set(visible.map(person => String(person.id)));
-    for (const [id, row] of previous) if (!visibleIds.has(id)) row.remove();
-    for (const [index, person] of visible.entries()) {
-      const id = String(person.id);
-      const signature = JSON.stringify([session.name, session.status, person]);
-      let row = previous.get(id);
-      if (row?.rosterSignature !== signature) {
-        const replacement = rosterRow(session, person);
-        replacement.rosterSignature = signature;
-        row?.replaceWith(replacement);
-        row = replacement;
-      }
-      const next = body.rows[index];
-      if (row !== next) body.insertBefore(row, next || null);
+    for (const [id, row] of previous) if (!visibleIds.has(id)) {
+      row.remove();
+      previous.delete(id);
     }
+    let next = body.firstElementChild;
+    for (const person of visible) {
+      const id = String(person.id);
+      const oldRow = previous.get(id);
+      const row = refreshRosterRow(session, person, oldRow);
+      if (oldRow === next) next = row;
+      if (row !== next) body.insertBefore(row, next);
+      next = row.nextElementSibling;
+      previous.set(id, row);
+    }
+    body.rosterRows = previous;
+    body.rosterSession = session;
     if (!visible.length) {
       const row = body.insertRow(), cell = row.insertCell();
       cell.colSpan = 6;
@@ -1009,7 +1214,7 @@ $('confirm-delete-attendance').onclick = async () => {
   state.attendanceBusy = true; $('confirm-delete-attendance').disabled = true; $('cancel-delete-attendance').disabled = true; updateControls();
   try {
     await api('/api/attendance/sessions', 'DELETE', { confirmed: true });
-    ++attendanceRequest; attendanceSignature = ''; state.viewedAttendance = null; state.activeAttendance = null; state.attendanceSessionCount = 0;
+    ++attendanceRequest; attendanceSignature = ''; historySignature = ''; rosterSignature = ''; state.viewedAttendance = null; state.activeAttendance = null; state.attendanceSessionCount = 0;
     $('roster-search').value = ''; $('roster-filter').value = ''; $('session-name').value = '';
     $('delete-attendance-dialog').close();
     await refreshAttendance(); result('Attendance cleared', 'Start a new session when you are ready.'); toast('All attendance deleted.');
@@ -1026,10 +1231,49 @@ for (const id of ['crossing-axis', 'entry-direction']) $(id).onchange = () => {
   stopScan(); if (id === 'crossing-axis') { const vertical = $('crossing-axis').value === 'y'; $('entry-direction').options[0].textContent = vertical ? 'Top → bottom' : 'Left → right'; $('entry-direction').options[1].textContent = vertical ? 'Bottom → top' : 'Right → left'; } liveTracker.render();
 };
 function renderMovementLog(detail) {
-  const holder = $('movement-log'); holder.replaceChildren(); if (!detail) return;
-  const heading = document.createElement('h3'); heading.textContent = 'Movement history'; holder.append(heading);
-  if (!detail.movements.length) { const empty = document.createElement('p'); empty.className = 'message'; empty.textContent = 'No arrivals or departures recorded yet.'; holder.append(empty); return; }
-  for (const event of detail.movements) { const row = document.createElement('p'); row.className = 'movement-log-row'; const name = document.createElement('strong'); name.textContent = event.name; const text = document.createElement('span'); text.textContent = `${event.action.replaceAll('_', ' ')} · ${event.source} · ${new Date(event.occurred_at).toLocaleString()}${event.note ? ' · ' + event.note : ''}`; row.append(name, text); holder.append(row); }
+  const holder = $('movement-log');
+  if (!detail) {
+    holder.replaceChildren();
+    holder.movementRows = null;
+    return;
+  }
+  if (!holder.movementRows || !detail.movements.length) {
+    const heading = document.createElement('h3');
+    heading.textContent = 'Movement history';
+    holder.replaceChildren(heading);
+    holder.movementRows = new Map();
+    if (!detail.movements.length) {
+      const empty = document.createElement('p');
+      empty.className = 'message';
+      empty.textContent = 'No arrivals or departures recorded yet.';
+      holder.append(empty);
+      holder.movementRows = null;
+      return;
+    }
+  }
+  const previous = holder.movementRows, rows = new Map();
+  let next = holder.firstElementChild.nextElementSibling;
+  for (const event of detail.movements) {
+    const signature = JSON.stringify([event.name, event.action, event.source, event.occurred_at, event.note]);
+    let row = previous.get(event.id);
+    if (row?.movementSignature !== signature) {
+      const replacement = document.createElement('p');
+      replacement.className = 'movement-log-row';
+      replacement.movementSignature = signature;
+      const name = document.createElement('strong'), text = document.createElement('span');
+      name.textContent = event.name;
+      text.textContent = `${event.action.replaceAll('_', ' ')} · ${event.source} · ${new Date(event.occurred_at).toLocaleString()}${event.note ? ' · ' + event.note : ''}`;
+      replacement.append(name, text);
+      if (row === next) next = replacement;
+      row?.replaceWith(replacement);
+      row = replacement;
+    }
+    if (row !== next) holder.insertBefore(row, next);
+    next = row.nextElementSibling;
+    rows.set(event.id, row);
+  }
+  for (const [id, row] of previous) if (!rows.has(id)) row.remove();
+  holder.movementRows = rows;
 }
 let staffMovement = null;
 function askStaffMovement(session, person, action) { stopScan(); staffMovement = { session: session.id, record: person.id, action }; $('staff-movement-heading').textContent = action === 'check_out' ? 'Record check-out' : 'Record check-in'; $('staff-movement-description').textContent = `${person.name} · ${session.name}. Verify the movement before saving.`; $('staff-movement-note').value = ''; $('staff-movement-error').hidden = true; $('staff-movement-dialog').showModal(); }

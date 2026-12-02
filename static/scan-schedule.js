@@ -17,6 +17,9 @@ window.IdentiqScan = (() => {
       return Math.max(0, Math.min(1000, Math.ceil(nextCapture + (nextCapture < 40 ? 0 : 10) - frameElapsedMs)));
     }
     const hint = data.retry_after_ms;
+    // Rapid scans already wait on a fresh video frame. A second timer after
+    // a saved match or while tracking delays the next person's check-in.
+    if (followsCamera && Number.isFinite(hint) && hint > 0 && hint < 40) return 0;
     // The next inference also consumes time before the server can count it.
     // Use the last processing duration as an estimate; the server still checks
     // frame freshness, spacing and all confirmations for every observation.
@@ -32,12 +35,45 @@ window.IdentiqScan = (() => {
       face_count:Number.isFinite(data.face_count) ? Math.max(0,Math.floor(data.face_count)) : data.box ? 1 : 0,
     };
   }
+  function uploadBudget() {
+    let msPerByte = 0;
+    const size = image => {
+      if (Number.isFinite(image?.size)) return image.size;
+      if (typeof image === 'string' && image.startsWith('data:image/jpeg;base64,'))
+        return Math.floor((image.length - image.indexOf(',') - 1) * 3 / 4);
+      return 0;
+    };
+    const bytes = images => images.reduce((total, image) => total + size(image), 0);
+    return {
+      observe(uploadMs, images) {
+        const total = bytes(images);
+        if (total > 0 && Number.isFinite(uploadMs) && uploadMs >= 0) {
+          const measured = uploadMs / total;
+          msPerByte = msPerByte ? .5 * (msPerByte + measured) : measured;
+        }
+      },
+      allows(queued, next) {
+        const queuedBytes = bytes(queued), nextBytes = size(next);
+        // Keep short uploads together. For a large oldest frame, avoid adding
+        // a long upload unless the next image dominates the existing prefix.
+        return size(queued[0]) * msPerByte < 30 || nextBytes > 1.5 * queuedBytes ||
+          (queuedBytes + nextBytes) * msPerByte <= 80;
+      },
+    };
+  }
   // References are shared across people: one scene is uploaded once, while
   // every provisional identity has its own bounded queue. Identity is always
   // rechecked by the server; a box or a queue key is never match evidence.
   function faceBuffer() {
     const queues=new Map();let warmup=[],targets=[];
-    const prune=(items,now)=>items.filter(item=>now-item.capturedAt<=1500).slice(-4);
+    const prune = (items, now) => {
+      const fresh = items.filter(item => now - item.capturedAt <= 1500);
+      if (fresh.length <= 4) return fresh;
+      // A slow scan can outlast a walk-by. Reserve its first changed frame
+      // while keeping the latest three for movement and confirmation.
+      const older = fresh.slice(0, -3);
+      return [older.find(item => item.enteredScene) || older.at(-1), ...fresh.slice(-3)];
+    };
     return {
       push(frame) {
         warmup=prune([...warmup,frame],frame.capturedAt);
@@ -51,13 +87,14 @@ window.IdentiqScan = (() => {
         warmup=prune(warmup,now);
         return targets.length>0;
       },
-      take(now) {
+      take(now, readyOnly = false) {
         warmup=prune(warmup,now);
         let oldest=warmup[0] || null;
         for(const [id,items] of queues){
           const fresh=prune(items,now);queues.set(id,fresh);
           if(fresh.length && (!oldest || fresh[0].capturedAt<oldest.capturedAt))oldest=fresh[0];
         }
+        if (readyOnly && oldest?.encoding) return null;
         if(oldest){
           for(const [id,items] of queues)queues.set(id,items.filter(item=>item.capturedAt>oldest.capturedAt));
           warmup=warmup.filter(item=>item.capturedAt>oldest.capturedAt);
@@ -69,44 +106,155 @@ window.IdentiqScan = (() => {
     };
   }
   // Arm the callback at capture time so the camera and server can work in parallel.
-  function frameClock(video, signal) {
+  function frameClock(video, signal, onFrame) {
     if (typeof video.requestVideoFrameCallback !== 'function') return null;
     let callback = null, release = null, pending = null;
+    function wake(mediaTime) {
+      release?.(mediaTime);
+      release = pending = null;
+    }
     function reset() {
       if (callback !== null) video.cancelVideoFrameCallback(callback);
       callback = null;
-      release?.();
-      release = pending = null;
+      wake();
     }
-    function captured() {
-      reset();
-      if (signal.aborted) return;
-      pending = new Promise(resolve => { release = resolve; });
-      callback = video.requestVideoFrameCallback(() => {
+    function schedule() {
+      if (callback !== null || signal.aborted) return;
+      callback = video.requestVideoFrameCallback((_now, metadata) => {
         callback = null;
-        reset();
+        const mediaTime = metadata?.mediaTime;
+        wake(mediaTime);
+        if (onFrame && !signal.aborted) {
+          onFrame(mediaTime);
+          schedule();
+        }
       });
     }
+    function captured() {
+      if (signal.aborted) return;
+      pending ??= new Promise(resolve => { release = resolve; });
+      schedule();
+    }
     signal.addEventListener('abort', reset, {once:true});
-    return { captured, ready: () => pending, close() {
+    return { captured, ready: () => pending, buffered() {
+      wake();
+      captured();
+    }, close() {
       signal.removeEventListener('abort', reset);
       reset();
     }};
   }
-  function captureSize() {
-    let size = 1920, lastFull = -Infinity, slowFullScan = false, needsDetail = false;
+  // Keep one camera frame available before the video element presents it.
+  // Readers on a cloned track can stop without affecting the staff preview.
+  function cameraFrames(track, signal, notify) {
+    if (signal.aborted || !track?.clone || typeof MediaStreamTrackProcessor !== 'function') return null;
+    let clone, reader, latest, arrived = -Infinity, closed = false;
+    function close() {
+      if (closed) return;
+      closed = true;
+      latest?.close();
+      latest = null;
+      reader?.cancel().catch(() => {});
+      clone?.stop();
+    }
+    try {
+      clone = track.clone();
+      reader = new MediaStreamTrackProcessor({track:clone, maxBufferSize:1}).readable.getReader();
+    } catch (error) { close(); return null; }
+    signal.addEventListener('abort', close, {once:true});
+    async function read() {
+      try {
+        while (!closed) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          if (closed) { value.close(); break; }
+          if (!Number.isFinite(value.timestamp) || latest && value.timestamp === latest.timestamp) {
+            value.close();
+            continue;
+          }
+          latest?.close();
+          latest = value;
+          arrived = performance.now();
+          notify();
+        }
+      } catch (error) {
+        // The video-element clock continues if direct camera delivery stops.
+      } finally {
+        signal.removeEventListener('abort', close);
+        close();
+        reader.releaseLock();
+      }
+    }
+    read();
+    return {current:now => now - arrived < 70 ? latest : null, get arrivedAt() { return arrived; }};
+  }
+  // Compare a small image of the scene before choosing the next JPEG size.
+  // The server still runs face detection and matching on each submitted frame.
+  function sceneSampler() {
+    let context, reference, disabled = false;
+    return video => {
+      if (disabled) return null;
+      try {
+        if (!context) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 96;
+          canvas.height = 54;
+          context = canvas.getContext('2d', {willReadFrequently:true});
+        }
+        context.drawImage(video, 0, 0, 96, 54);
+        const pixels = context.getImageData(0, 0, 96, 54).data;
+        if (reference) {
+          let changed = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            const difference = Math.max(Math.abs(pixels[i] - reference[i]),
+              Math.abs(pixels[i+1] - reference[i+1]), Math.abs(pixels[i+2] - reference[i+2]));
+            if (difference < 12) continue;
+            changed++;
+            if (changed === 4) {
+              reference = pixels;
+              return 'motion';
+            }
+          }
+          return 'still';
+        }
+        reference = pixels;
+        return 'first';
+      } catch (error) {
+        disabled = true;
+        return null;
+      }
+    };
+  }
+  function captureSize(rapidCheckIn = false) {
+    let sampleScene = null, fullUntil = -Infinity, enteredScene = false;
+    let firstCaptureAt = null, awaitingFirst = rapidCheckIn;
+    let size = 1920, lastFull = -Infinity, slowFullScan = false, needsDetail = false, quickProbe = false;
     return {
       observe(result, video, submittedSize, frameCount = 1) {
+        const msPerFrame = result.processing_ms / frameCount;
+        if (awaitingFirst && !(msPerFrame >= 25)) sampleScene = null;
+        awaitingFirst = false;
         size = 1920;
+        quickProbe = false;
+        if (result.code !== 'no_face' || result.faces?.length !== 0) {
+          sampleScene = null;
+          fullUntil = -Infinity;
+        } else if (rapidCheckIn && submittedSize === 1920 && msPerFrame >= 25) {
+          sampleScene ??= sceneSampler();
+        }
         const faces = result.faces || [result];
         needsDetail = faces.some(face => (face.attendance?.status === 'confirming' && !(face.quality?.sharpness >= 24 && face.similarity >= .8)) ||
           ['too_small', 'blurry', 'low_light', 'uncertain_detection'].includes(face.code));
         if (needsDetail) return;
         if (submittedSize === 1920 && Number.isFinite(result.processing_ms))
-          slowFullScan = result.processing_ms / frameCount >= 80;
+          slowFullScan = msPerFrame >= 80;
         if (slowFullScan && result.code === 'no_face' && faces.length === 0) {
           size = 960;
           return;
+        }
+        if (rapidCheckIn && submittedSize === 1920 && result.code === 'no_face' &&
+            msPerFrame >= 25) {
+          quickProbe = true;
         }
         if (!faces.length) return;
         let pixels = Infinity;
@@ -123,14 +271,106 @@ window.IdentiqScan = (() => {
           }
         }
       },
-      next(now) {
+      next(now, video, cameraFrame) {
+        enteredScene = false;
+        const canSample = Math.max(video?.videoWidth || 0, video?.videoHeight || 0) > 512;
+        // The first HD search can take several camera frames on a slower CPU.
+        // Keep its full frame and avoid filling the entire pending queue with
+        // copies of the same scene while waiting for the first answer.
+        if (awaitingFirst && canSample && firstCaptureAt === null) {
+          firstCaptureAt = now;
+          sampleScene = sceneSampler();
+          sampleScene(cameraFrame || video);
+        }
+        if (sampleScene && canSample && (!awaitingFirst || now - firstCaptureAt >= 32)) {
+          if (now < fullUntil) {
+            lastFull = now;
+            return 1920;
+          }
+          const change = sampleScene(cameraFrame || video);
+          if (change !== null) {
+            enteredScene = change === 'motion';
+            if (enteredScene) fullUntil = now + 85;
+            // At 512 pixels the server can search an idle frame in one YuNet pass.
+            if (change === 'still' && now - lastFull < 100) return 512;
+            lastFull = now;
+            return 1920;
+          }
+        }
+        // Try one smaller search, then restore full detail even if another
+        // video frame arrives before the smaller search has returned.
+        if (quickProbe) {
+          quickProbe = false;
+          return 960;
+        }
         if (size < 1920 && now - lastFull < 500) return size;
         lastFull = now;
         return 1920;
       },
+      get enteredScene() { return enteredScene; },
       jpegQuality() { return needsDetail ? .9 : .78; },
-      reset() { size = 1920; slowFullScan = false; needsDetail = false; },
+      reset() {
+        firstCaptureAt = null;
+        awaitingFirst = rapidCheckIn;
+        sampleScene = null;
+        fullUntil = -Infinity;
+        enteredScene = false;
+        size = 1920;
+        slowFullScan = needsDetail = quickProbe = false;
+      },
     };
   }
-  return {delay, record, faceBuffer, frameClock, captureSize, last:() => sample ? {...sample} : null};
+  function adaptiveJpeg(signal) {
+    if (typeof Worker !== 'function' || typeof createImageBitmap !== 'function') return null;
+    let worker, ready = false, disabled = false, finishJob, useWorkerUntil = 0;
+    const nativeStarts = new Set();
+    const disable = () => {
+      disabled = true;
+      worker?.terminate();
+      finishJob?.(undefined);
+      finishJob = null;
+    };
+    signal.addEventListener('abort', disable, {once:true});
+    return (video, width, height, quality, nativeEncode) => {
+      if (disabled || Math.max(width, height) < 1280) return nativeEncode();
+      const started = performance.now();
+      const oldestStart = nativeStarts.values().next().value;
+      if (started < useWorkerUntil || started - oldestStart >= 32) {
+        if (!worker) {
+          try {
+            worker = new Worker('/static/scan-encoder.js');
+            worker.onerror = worker.onmessageerror = disable;
+            worker.onmessage = ({data}) => {
+              if (!data) { disable(); return; }
+              if (data.ready) { ready = true; return; }
+              finishJob?.(data.jpeg);
+              finishJob = null;
+            };
+          } catch (error) { disable(); }
+        }
+        if (!disabled && ready && !finishJob) {
+          return new Promise(resolve => {
+            finishJob = resolve;
+            let snapshot;
+            try { snapshot = createImageBitmap(video); }
+            catch (error) { disable(); return; }
+            snapshot.then(bitmap => {
+              if (disabled) { bitmap.close(); return; }
+              try { worker.postMessage({bitmap, width, height, quality}, [bitmap]); }
+              catch (error) { bitmap.close(); disable(); }
+            }, disable);
+          });
+        }
+      }
+      const image = nativeEncode();
+      if (!(image instanceof Promise)) return image;
+      nativeStarts.add(started);
+      return image.finally(() => {
+        nativeStarts.delete(started);
+        const ended = performance.now();
+        if (ended - started >= 32) useWorkerUntil = ended + 1000;
+      });
+    };
+  }
+  return {delay, record, uploadBudget, faceBuffer, frameClock, captureSize, adaptiveJpeg, cameraFrames, last:() => sample ? {...sample} : null};
 })();

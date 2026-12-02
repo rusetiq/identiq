@@ -4,6 +4,7 @@ class FaceTracker {
     Object.assign(this,{video,canvas,request,capture,onUpdate,pause,guide});
     this.generation=0;this.running=false;this.analysis=null;this.readyStreak=0;this.lastSample=0;
     this.box=null;this.matched=false;this.highlights=[];
+    this.renderFrame=null;
   }
   start() {
     this.stop();this.running=true;const generation=++this.generation;
@@ -41,16 +42,40 @@ class FaceTracker {
   status(data) {
     const ready=data?.status==='ready',panel=document.getElementById('tracking-status');
     panel.classList.toggle('ready',ready);panel.classList.toggle('adjust',!!data && !ready);
-    document.getElementById('tracking-title').textContent=ready?data.face_count>1?`${data.face_count} faces detected`:'Face detected':data?.face_count>0?'Faces need adjustment':this.running?'Looking for faces':'Camera off';
-    document.getElementById('tracking-detail').textContent=data?.message || (this.running?'Tracking starts when faces enter the frame.':'Enable camera to see live facial landmarks.');
-    document.getElementById('tracking-metrics').hidden=!this.running;
-    document.getElementById('face-metric').textContent=data?.faces?`${data.face_count} faces · ${data.ready_count || 0} ready`:data?.quality?`Face ${data.quality.face_size_px}px`:'No face yet';
-    document.getElementById('clarity-metric').textContent='Local facial landmarks';
-    document.getElementById('face-metric').title=data?.quality?`Normalized sharpness ${data.quality.sharpness}; brightness ${data.quality.brightness}`:'';
+    const title = ready ? data.face_count > 1 ? `${data.face_count} faces detected` : 'Face detected'
+      : data?.face_count > 0 ? 'Faces need adjustment' : this.running ? 'Looking for faces' : 'Camera off';
+    const detail = data?.message || (this.running ? 'Tracking starts when faces enter the frame.' : 'Enable camera to see live facial landmarks.');
+    const text = data?.faces ? `${data.face_count} faces · ${data.ready_count || 0} ready`
+      : data?.quality ? `Face ${data.quality.face_size_px}px` : 'No face yet';
+    const tooltip = data?.quality ? `Normalized sharpness ${data.quality.sharpness}; brightness ${data.quality.brightness}` : '';
+    const heading = document.getElementById('tracking-title'), description = document.getElementById('tracking-detail');
+    const metrics = document.getElementById('tracking-metrics'), count = document.getElementById('face-metric');
+    const clarity = document.getElementById('clarity-metric');
+    if (heading.textContent !== title) heading.textContent = title;
+    if (description.textContent !== detail) description.textContent = detail;
+    if (metrics.hidden !== !this.running) metrics.hidden = !this.running;
+    if (count.textContent !== text) count.textContent = text;
+    if (count.title !== tooltip) count.title = tooltip;
+    if (clarity.textContent !== 'Local facial landmarks') clarity.textContent = 'Local facial landmarks';
   }
-  highlight(box,matched) {this.box=box;this.matched=matched;this.highlights=[];this.highlightTime=performance.now();this.render();}
-  highlightGroup(faces) {this.box=null;this.highlights=faces;this.highlightTime=performance.now();this.render();}
+  highlight(box,matched) {this.box=box;this.matched=matched;this.highlights=[];this.highlightTime=performance.now();this.queueRender();}
+  highlightGroup(faces) {this.box=null;this.highlights=faces;this.highlightTime=performance.now();this.queueRender();}
+  queueRender() {
+    // Shared previews still need their overlay when the source tab is hidden.
+    if (document.hidden || typeof requestAnimationFrame !== 'function') { this.render(); return; }
+    if (this.renderFrame !== null) return;
+    this.renderFrame = requestAnimationFrame(() => {
+      this.renderFrame = null;
+      this.render();
+    });
+  }
+  cancelRender() {
+    if (this.renderFrame === null) return;
+    cancelAnimationFrame(this.renderFrame);
+    this.renderFrame = null;
+  }
   render() {
+    this.cancelRender();
     const canvas=this.canvas,video=this.video;
     if(!video.videoWidth || !canvas.clientWidth) return;
     const width=Math.round(canvas.clientWidth*devicePixelRatio),height=Math.round(canvas.clientHeight*devicePixelRatio);
@@ -103,6 +128,7 @@ class FaceTracker {
     canvas.dataset.landmarkCount=String(count);
   }
   stop() {
+    this.cancelRender();
     this.running=false;this.generation++;this.analysis=null;this.readyStreak=0;this.box=null;this.matched=false;this.highlights=[];
     this.canvas.getContext('2d').clearRect(0,0,this.canvas.width,this.canvas.height);this.canvas.dataset.landmarkCount='0';this.canvas.dataset.faceCount='0';
     this.status(null);

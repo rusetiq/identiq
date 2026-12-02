@@ -9,7 +9,7 @@ class SharedRoom {
     $('stop-sharing').onclick=()=>this.release();
     window.addEventListener('offline',()=>{connectionStatus('socket',true);clearTimeout(this.retry);this.socket?.close();});
     window.addEventListener('online',()=>{clearTimeout(this.retry);this.connect();});
-    document.addEventListener('visibilitychange',()=>{if(!document.hidden && !this.connected){clearTimeout(this.retry);this.connect();}});
+    document.addEventListener('visibilitychange',()=>{this.subscribePreview();if(!document.hidden && !this.connected){clearTimeout(this.retry);this.connect();}});
     window.addEventListener('pagehide',()=>this.shutdown());
     this.connect();
   }
@@ -29,10 +29,15 @@ class SharedRoom {
     try{socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/shared/ws`);}catch(error){this.connecting=false;this.schedule();return;}
     this.socket=socket;socket.binaryType='blob';
     const deadline=setTimeout(()=>{if(!this.connected)socket.close();},8000);
-    socket.onopen=()=>socket.send(JSON.stringify({type:'hello',token}));
+    socket.onopen=()=>{
+      this.previewSubscribed=this.wantsPreview();
+      socket.send(JSON.stringify({type:'hello',token,preview_ack:true,preview:this.previewSubscribed}));
+    };
     socket.onmessage=event=>{
       if(this.socket!==socket)return;this.lastHeard=Date.now();
-      if(event.data instanceof Blob){this.showPreview(event.data);return;}
+      if(event.data instanceof Blob){this.showPreview(event.data,()=>{
+        if(this.socket===socket && this.connected && this.snapshot?.preview_ack)this.send({type:'preview_decoded'});
+      });return;}
       try{
         const message=JSON.parse(event.data);
         if(message.type==='auth_required'){expiredSession();return;}
@@ -54,6 +59,7 @@ class SharedRoom {
       clearTimeout(deadline);if(this.socket!==socket)return;
       if(this.source && this.shareIntent){this.shareIntent=!!state.stream;this.resumeKey=this.snapshot.source_key;this.restoreSession=this.snapshot.armed?this.snapshot.session_id:null;}
       this.recovering=this.shareIntent;this.claimPending=false;this.connected=false;this.connecting=false;
+      this.lastAttendance=-1;
       this.applying=true;if(this.source)stopScan();this.applying=false;
       this.snapshot=null;clearInterval(this.uploadTimer);this.uploadTimer=null;clearInterval(this.heartbeat);this.heartbeat=null;
       this.clearPreview();connectionStatus('socket',true);updateControls();this.schedule();
@@ -93,7 +99,11 @@ class SharedRoom {
         if(this.releasing){this.send({type:'release'});return;}
         this.claimPending=false;this.shareIntent=true;this.resumeKey=message.source_key;this.clearPreview();
         if(!state.stream || state.mode!=='attendance'){this.release();return;}
-        if(!this.uploadTimer){this.uploadTimer=setInterval(()=>this.publish(),200);this.publish();}
+        const tick=message.viewers ? 50 : 1000;
+        if(!this.uploadTimer || this.previewTick!==tick){
+          clearInterval(this.uploadTimer);this.previewTick=tick;
+          this.uploadTimer=setInterval(()=>this.publish(),tick);this.publish();
+        }
         if(this.recovering && message.ready){
           const restore=this.restoreSession;this.recovering=false;this.restoreSession=null;
           // A surviving server owns the pause state. After a restart, restore only the same day.
@@ -108,7 +118,7 @@ class SharedRoom {
         if(!message.source_id || !message.ready)this.clearPreview();
       }
       if(this.lastAttendance!==message.attendance_revision){this.lastAttendance=message.attendance_revision;refreshAttendance().catch(error=>{if(!transientError(error))toast(error.message);});}
-      updateControls();liveTracker.render();
+      updateControls();liveTracker.queueRender();
     }finally{this.applying=false;}
   }
   previewOptions(){
@@ -116,12 +126,13 @@ class SharedRoom {
     const limited=!!(link?.saveData || ['slow-2g','2g'].includes(link?.effectiveType)
       || link?.downlink>0 && link.downlink<1.5
       || scan && Date.now()-scan.recorded_at<15000 && scan.request_ms>1000);
-    return {interval:limited || !this.snapshot?.viewers ? 1000 : 500,width:limited?360:480,quality:limited ? .5 : .65,limited};
+    if(!this.snapshot?.viewers)return {interval:1000,width:160,quality:.4,limited};
+    return {interval:limited ? 250 : 50,width:limited?360:480,quality:limited ? .5 : .65,limited};
   }
   publish(){
     if(!this.source || !state.stream || !this.connected || state.mode!=='attendance' || this.encoding)return;
     const options=this.previewOptions(),now=performance.now();
-    if(now-this.lastUpload<options.interval || this.socket.bufferedAmount>64000)return;
+    if((this.lastUpload && now-this.lastUpload<options.interval-2) || this.socket.bufferedAmount>64000)return;
     const video=$('video');if(!video.videoWidth || video.readyState<2)return;
     this.lastUpload=now;
     const canvas=this.canvas,width=options.width,height=Math.max(1,Math.min(Math.round(width*1.125),Math.round(width*$('viewfinder').clientHeight/$('viewfinder').clientWidth)));
@@ -132,18 +143,44 @@ class SharedRoom {
     this.encoding=true;const socket=this.socket,key=this.resumeKey;
     canvas.toBlob(blob=>{this.encoding=false;if(blob && this.source && this.connected && this.socket===socket && this.resumeKey===key && socket.bufferedAmount<64000)this.send(blob);},'image/jpeg',options.quality);
   }
-  showPreview(blob){
-    if(this.source || !this.snapshot?.ready || state.mode!=='attendance')return;
+  wantsPreview(){return state.mode==='attendance' && !document.hidden;}
+  subscribePreview(){
+    if(!this.connected || !this.snapshot?.preview_ack)return;
+    const enabled=this.wantsPreview();
+    if(enabled===this.previewSubscribed)return;
+    if(this.send({type:'subscribe_preview',enabled}))this.previewSubscribed=enabled;
+    if(!enabled){this.clearPreview(false);this.fpsSince=null;this.previewFps=null;}
+  }
+  showPreview(blob,decoded){
+    if(this.source || !this.snapshot?.ready || !this.wantsPreview()){decoded();return;}
     this.clearPreview(false);this.previewUrl=URL.createObjectURL(blob);
-    $('shared-feed').onload=()=>{$('feed-resolution').textContent=`${$('shared-feed').naturalWidth} × ${$('shared-feed').naturalHeight}`;};$('shared-feed').src=this.previewUrl;$('shared-feed').hidden=false;
+    const feed=$('shared-feed');
+    this.finishPreview=decoded;
+    feed.onload=()=>{
+      const now=performance.now();
+      if(this.fpsSince==null){this.fpsSince=now;this.displayedFrames=0;this.previewFps=null;}
+      else this.displayedFrames++;
+      if(now-this.fpsSince>=1000){
+        this.previewFps=Math.round(this.displayedFrames*1000/(now-this.fpsSince));
+        this.fpsSince=now;this.displayedFrames=0;
+      }
+      $('feed-resolution').textContent=feed.naturalWidth+' × '+feed.naturalHeight+(this.previewFps==null?'':' · '+this.previewFps+' FPS');
+      this.finishPreview?.();this.finishPreview=null;
+    };
+    feed.onerror=()=>{this.finishPreview?.();this.finishPreview=null;};
+    feed.src=this.previewUrl;feed.hidden=false;
     $('camera-empty').hidden=true;$('overlay').hidden=true;$('video').hidden=true;
     $('viewfinder').classList.add('live');$('feed-label').textContent=this.snapshot.running?'SHARED ATTENDANCE SCAN':'SHARED LIVE PREVIEW';
   }
   clearPreview(reset=true){
-    if(this.previewUrl){URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
-    if(reset){$('shared-feed').hidden=true;$('shared-feed').removeAttribute('src');$('overlay').hidden=false;$('video').hidden=false;$('camera-empty').hidden=!!state.stream;if(!state.stream)$('viewfinder').classList.remove('live');}
+    if(this.previewUrl){
+      $('shared-feed').onload=$('shared-feed').onerror=null;
+      this.finishPreview?.();this.finishPreview=null;
+      URL.revokeObjectURL(this.previewUrl);this.previewUrl=null;}
+    if(reset){this.fpsSince=null;this.previewFps=null;$('shared-feed').hidden=true;$('shared-feed').removeAttribute('src');$('overlay').hidden=false;$('video').hidden=false;$('camera-empty').hidden=!!state.stream;if(!state.stream)$('viewfinder').classList.remove('live');}
   }
   renderControls(){
+    this.subscribePreview();
     const snap=this.snapshot,available=this.connected && !!snap?.source_id && snap.ready;
     $('shared-status').textContent=!this.connected?'Connection interrupted. Reconnecting automatically…':snap?.recovering?'Camera connection interrupted. Waiting for it to reconnect…':!snap?.source_id?'Enable this device’s camera, then choose Share this camera.':this.source?`Sharing this camera · ${snap.staff_tabs} staff tabs · ${snap.running?'Scanning':snap.armed?'Recovering camera':'Paused'}`:`Viewing shared camera · ${snap.staff_tabs} staff tabs · ${snap.ready?(snap.running?'Scanning':'Paused'):'Waiting for the camera'}`;
     $('share-camera').hidden=!!snap?.source_id || !!snap?.recovering;$('share-camera').disabled=!this.connected || !state.stream || !state.ready || state.mode!=='attendance' || state.enrolling;

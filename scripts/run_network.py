@@ -177,7 +177,7 @@ x509_extensions = extensions
 CN = Identiq local network
 [extensions]
 basicConstraints = critical, CA:TRUE
-keyUsage = critical, digitalSignature, keyEncipherment, keyCertSign
+keyUsage = critical, digitalSignature, keyCertSign
 extendedKeyUsage = serverAuth
 subjectAltName = IP:{address},IP:127.0.0.1,DNS:localhost
 '''
@@ -188,7 +188,8 @@ subjectAltName = IP:{address},IP:127.0.0.1,DNS:localhost
     try:
         old_mask = os.umask(0o077) if hasattr(os, 'umask') else None
         try:
-            subprocess.run([openssl_bin, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
+            subprocess.run([openssl_bin, 'req', '-x509', '-newkey', 'ec',
+                            '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '365',
                             '-config', cnf_path, '-keyout', str(key), '-out', str(certificate)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         finally:

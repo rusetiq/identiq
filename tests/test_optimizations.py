@@ -161,9 +161,13 @@ def test_repeated_confirmed_sightings_do_not_rewrite_the_database(setup,image):
     # Last-seen still refreshes after the reporting interval, without another arrival.
     with original() as db:
         db.execute("UPDATE attendance_records SET last_seen_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 seconds') WHERE session_id=?",(sid,))
+        revision = db.execute('SELECT max(id) FROM roster_changes').fetchone()[0]
     statements.clear()
     assert recognize(client,headers,image,sid,scanner).json['attendance']['status']=='present'
-    assert len([sql for sql in statements if sql.startswith('UPDATE attendance_records')])==1
+    assert any(sql.startswith('UPDATE attendance_records') for sql in statements)
+    # SQLite traces the outer UPDATE again as each trigger step runs.
+    with original() as db:
+        assert db.execute('SELECT max(id) FROM roster_changes').fetchone()[0] == revision + 1
     assert len(attendance.detail(sid)['movements'])==1
 
 

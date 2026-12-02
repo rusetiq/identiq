@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
 
-function scheduling(){
-  const context=vm.createContext({window:{},Date});
+function scheduling(globals = {}){
+  const context=vm.createContext({window:{},Date,...globals});
   vm.runInContext(fs.readFileSync('static/scan-schedule.js','utf8'),context);
   return context.window.IdentiqScan;
 }
@@ -42,6 +42,24 @@ test('invalid or extreme hints cannot create a tight loop or an unbounded wait',
   assert.equal(scan.delay({face_count:1,retry_after_ms:Infinity},true),250);
   assert.equal(scan.delay({retry_after_ms:0},true),100);
   assert.equal(scan.delay({face_count:1,retry_after_ms:900000},true),1000);
+});
+
+test('rapid attendance can continue on the next video frame after a check-in',()=>{
+  const scan=scheduling();
+  const data={face_count:1,faces:[{status:'matched',attendance:{status:'present'}}],retry_after_ms:14,processing_ms:10};
+  assert.equal(scan.delay(data,true,14,true),0);
+  assert.equal(scan.delay(data,true,14,false),40);
+});
+
+test('upload budget limits large bursts on slow links and recovers on a fast link',()=>{
+  const budget=scheduling().uploadBudget();
+  const large={size:150000}, small={size:45000};
+  assert.equal(budget.allows([large,large],large),true);
+  budget.observe(120,[large]);
+  assert.equal(budget.allows([large],large),false);
+  assert.equal(budget.allows([small,small],large),true);
+  for(let i=0;i<4;i++)budget.observe(2,[large]);
+  assert.equal(budget.allows([large,large],large),true);
 });
 
 test('scan diagnostics distinguish request time from processing without retaining identities',()=>{
@@ -166,6 +184,19 @@ test('slow empty attendance scans alternate compact searches with full-resolutio
   assert.equal(size.next(530),1920);
 });
 
+test('rapid check-in tries one compact capture after a moderately slow empty scan',()=>{
+  const size=scheduling().captureSize(true), video={videoWidth:1920,videoHeight:1080};
+  const empty={faces:[],code:'no_face',processing_ms:60};
+  assert.equal(size.next(0),1920);
+  size.observe(empty,video,1920,2);
+  assert.equal(size.next(40),960);
+  assert.equal(size.next(57),1920);
+  size.observe(empty,video,960,2);
+  assert.equal(size.next(80),1920);
+  size.observe(empty,video,1920,3);
+  assert.equal(size.next(100),1920);
+});
+
 
 test('group capture uses the smallest face and restores full detail if anyone needs it',()=>{
   const size=scheduling().captureSize(), video={videoWidth:1920,videoHeight:1080};
@@ -203,4 +234,151 @@ test('a sharp large provisional face can confirm at compact resolution',()=>{
   assert.equal(size.next(100),640);
   size.observe({faces:[{...face,similarity:.72}]},video);
   assert.equal(size.next(110),1920);
+});
+
+test('large slow captures switch to one worker while compact captures stay native', async () => {
+  let now = 0, worker, request, terminated = false;
+  class Encoder {
+    constructor() { worker = this; }
+    postMessage(job, transfer) { request = job; assert.deepEqual([...transfer], [bitmap]); }
+    terminate() { terminated = true; }
+  }
+  const video = {}, bitmap = {};
+  let broken = false;
+  const scan = scheduling({Worker:Encoder, Promise, performance:{now:() => now},
+    createImageBitmap(source) {
+      assert.equal(source, video);
+      if (broken) throw new Error('snapshot unavailable');
+      return Promise.resolve(bitmap);
+    }});
+  const controller = new AbortController();
+  const encode = scan.adaptiveJpeg(controller.signal);
+  const capture = (width = 1920) => encode(video, width, 540, .78, () => Promise.resolve('native'));
+  const slow = capture();
+  now = 50;
+  assert.equal(await slow, 'native');
+  assert.equal(await capture(960), 'native');
+  assert.equal(worker, undefined);
+  assert.equal(await capture(), 'native');
+  worker.onmessage({data:{ready:true}});
+  const accelerated = capture();
+  await Promise.resolve();
+  assert.deepEqual({...request}, {bitmap, width:1920, height:540, quality:.78});
+  assert.equal(await capture(), 'native');
+  worker.onmessage({data:{jpeg:'worker'}});
+  assert.equal(await accelerated, 'worker');
+  broken = true;
+  assert.equal(await capture(), undefined);
+  assert.equal(terminated, true);
+  assert.equal(await capture(), 'native');
+  controller.abort();
+});
+
+test('an expensive empty HD scan uses small probes and immediately restores detail on local motion', () => {
+  const video = {videoWidth:1920, videoHeight:1080};
+  let pixels = new Uint8ClampedArray(96*54*4), reads = 0;
+  const context = {drawImage() {}, getImageData() { reads++; return {data:pixels.slice()}; }};
+  const settings = scheduling({document:{createElement:() => ({getContext:() => context})}}).captureSize(true);
+  const empty = {code:'no_face', faces:[], processing_ms:40};
+  settings.observe(empty, video, 1920);
+  assert.equal(settings.next(0,video),1920);
+  assert.equal(settings.next(17,video),512);
+  assert.equal(settings.next(101,video),1920);
+  for (let x=0;x<4;x++) pixels[(317+x)*4] = 13;
+  assert.equal(settings.next(118,video),1920);
+  const atMotion = reads;
+  assert.equal(settings.next(135,video),1920);
+  assert.equal(reads,atMotion);
+  assert.equal(settings.next(205,video),512);
+  settings.observe({code:'quality',faces:[{code:'blurry'}]},video,512);
+  assert.equal(settings.next(220,video),1920);
+  assert.equal(settings.jpegQuality(),.9);
+  settings.observe(empty,video,1920);
+  assert.equal(settings.next(240,video),1920);
+  settings.reset();
+  assert.equal(settings.next(257,video),1920);
+});
+
+test('direct camera capture holds the newest frame and releases the clone when stopped', async () => {
+  let release, notifications = 0, now = 0, stopped = 0, unlocked = 0;
+  const clone = {stop() { stopped++; }};
+  const track = {clone:() => clone};
+  const reader = {
+    read:() => new Promise(resolve => { release = resolve; }),
+    async cancel() { release({done:true}); },
+    releaseLock() { unlocked++; },
+  };
+  class Processor {
+    constructor(options) {
+      assert.equal(options.track,clone);
+      assert.equal(options.maxBufferSize,1);
+      this.readable = {getReader:() => reader};
+    }
+  }
+  const scan = scheduling({MediaStreamTrackProcessor:Processor, performance:{now:() => now}});
+  const controller = new AbortController();
+  const camera = scan.cameraFrames(track, controller.signal, () => { notifications++; });
+  const closed = [];
+  const frame = id => ({timestamp:id, close:() => closed.push(id)});
+  assert.equal(camera.current(now),null);
+  const first = frame(100), second = frame(200);
+  release({value:first}); await new Promise(setImmediate);
+  assert.equal(camera.current(now),first);
+  now = 100;
+  assert.equal(camera.current(now),null);
+  release({value:second}); await new Promise(setImmediate);
+  assert.equal(camera.current(now),second);
+  assert.deepEqual(closed,[100]);
+  controller.abort(); await new Promise(setImmediate);
+  assert.equal(camera.current(now),null);
+  assert.deepEqual(closed,[100,200]);
+  assert.equal(notifications,2);
+  assert.equal(stopped,1);
+  assert.equal(unlocked,1);
+});
+
+test('a short entry stays buffered through a long scan and expires with the other camera frames', () => {
+  const buffer = scheduling().faceBuffer();
+  for (let time=0; time<=340; time+=17) buffer.push({capturedAt:time, enteredScene:time===34});
+  const remaining = [];
+  for (let frame; (frame = buffer.take(340)); ) remaining.push(frame.capturedAt);
+  assert.deepEqual(remaining,[34,306,323,340]);
+  buffer.push({capturedAt:350,enteredScene:true});
+  buffer.push({capturedAt:1851});
+  assert.equal(buffer.take(1851).capturedAt,1851);
+});
+
+test('a slow first response cannot fill the rapid buffer with full-size idle frames', () => {
+  const pixels = new Uint8ClampedArray(96*54*4);
+  const context = {drawImage() {}, getImageData:() => ({data:pixels.slice()})};
+  const settings = scheduling({document:{createElement:() => ({getContext:() => context})}}).captureSize(true);
+  const video = {videoWidth:1280,videoHeight:720};
+  assert.equal(settings.next(0,video),1920);
+  assert.equal(settings.next(17,video),1920);
+  assert.equal(settings.next(34,video),512);
+  pixels.fill(20,0,16);
+  assert.equal(settings.next(51,video),1920);
+  assert.equal(settings.enteredScene,true);
+  settings.observe({faces:[],code:'no_face',processing_ms:12},video,1920);
+  assert.equal(settings.next(160,video),1920);
+});
+
+test('unavailable direct capture releases its clone and retains the video scan path', () => {
+  let stopped = 0;
+  class UnsupportedProcessor { constructor() { throw new Error('unsupported track'); } }
+  const scan = scheduling({MediaStreamTrackProcessor:UnsupportedProcessor});
+  const track = {clone:() => ({stop() { stopped++; }})};
+  assert.equal(scan.cameraFrames(track, new AbortController().signal, () => {}),null);
+  assert.equal(stopped,1);
+});
+
+test('an unavailable pixel sampler returns to the original camera resolution schedule', () => {
+  let attempts = 0;
+  const scan = scheduling({document:{createElement() { attempts++; throw new Error('no canvas'); }}});
+  const settings = scan.captureSize(true), video = {videoWidth:1280,videoHeight:720};
+  settings.next(0,video);
+  settings.observe({code:'no_face',faces:[],processing_ms:40},video,1920);
+  assert.equal(settings.next(40,video),960);
+  assert.equal(settings.next(57,video),1920);
+  assert.equal(attempts,1);
 });

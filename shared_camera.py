@@ -11,20 +11,23 @@ from biometrics import FaceError, jpeg_dimensions
 class SharedCamera:
     def __init__(self, attendance, clock=time.monotonic):
         self.attendance=attendance;self.clock=clock;self.lock=threading.RLock()
-        self.clients=set();self.source=None;self.source_key=None;self.ready=False
+        self.frame_changed=threading.Condition(self.lock)
+        self.subscribers=set();self.clients=set();self.source=None;self.source_key=None;self.ready=False
         self.running=False;self.session_id=None;self.scanner_id=None;self.epoch=0
         self.action='automatic';self.axis='x';self.direction='positive'
         self.armed=False;self.lease=None;self.retired_lease=None;self.resumed=False
         self.revision=0;self.attendance_revision=0;self.frame=None;self.frame_sequence=0;self.frame_time=0
 
-    def connect(self):
+    def connect(self, preview=True):
         with self.lock:
             if len(self.clients)>=32:raise FaceError('shared_full','Too many staff tabs are connected.')
-            client=str(uuid.uuid4());self.clients.add(client);self.revision+=1;return client
+            client=str(uuid.uuid4());self.clients.add(client)
+            if preview:self.subscribers.add(client)
+            self.revision+=1;return client
 
     def disconnect(self, client):
         with self.lock:
-            self.clients.discard(client)
+            self.clients.discard(client);self.subscribers.discard(client)
             if self.source==client:
                 self.lease={'key':self.source_key,'armed':self.armed,'session_id':self.session_id,'expires':self.clock()+30}
                 self._release()
@@ -47,7 +50,7 @@ class SharedCamera:
                   'client_id':client,'source_id':self.source,'ready':self.ready,'running':self.running,
                   'session_id':self.session_id,'scanner_id':self.scanner_id,'epoch':self.epoch,
                   'action':self.action,'axis':self.axis,'direction':self.direction,'staff_tabs':len(self.clients)}
-            data.update(armed=self.armed or bool(self.lease and self.lease['armed']),recovering=bool(self.lease),resumed=self.resumed,viewers=max(0,len(self.clients)-(1 if self.source else 0)))
+            data.update(armed=self.armed or bool(self.lease and self.lease['armed']),recovering=bool(self.lease),resumed=self.resumed,viewers=len(self.subscribers)-int(self.source in self.subscribers),preview_enabled=client in self.subscribers)
             if client==self.source:data['source_key']=self.source_key
             return data
 
@@ -77,6 +80,9 @@ class SharedCamera:
                                       and self.session_id == self.attendance.active_session_id())
                         self.lease = None
                     else:self.action,self.axis,self.direction=options
+            elif kind=='subscribe_preview':
+                if message.get('enabled') is True:self.subscribers.add(client)
+                else:self.subscribers.discard(client)
             elif kind=='release':
                 if client!=self.source:raise FaceError('source_required','Only the camera source can stop sharing.')
                 self.lease=None;self._release()
@@ -103,7 +109,7 @@ class SharedCamera:
     def publish(self, client, frame):
         with self.lock:
             if client!=self.source:raise FaceError('source_required','Only the camera source can publish frames.')
-            if self.clock()-self.frame_time<.15 and self.ready:return
+            if self.clock()-self.frame_time<.035 and self.ready:return
             if not isinstance(frame,bytes) or not 4<=len(frame)<=350000:
                 raise FaceError('invalid_frame','Shared frame size is invalid.')
             try:
@@ -113,10 +119,16 @@ class SharedCamera:
             if not 1 <= width <= 1280 or not 1 <= height <= 1280:
                 raise FaceError('invalid_frame','Send a small JPEG preview.')
             self.frame=frame;self.frame_sequence+=1;self.frame_time=self.clock()
+            self.frame_changed.notify_all()
             if not self.ready:
                 self.ready=True;self.revision+=1
                 if self.armed:
                     self.running=True;self.scanner_id=str(uuid.uuid4());self.epoch+=1
+
+    def wait_for_frame(self, sequence):
+        with self.frame_changed:
+            if sequence == self.frame_sequence:
+                self.frame_changed.wait(timeout=.1)
 
     def latest(self):
         with self.lock:
@@ -134,6 +146,11 @@ class SharedCamera:
             or data.get('scanner_id')!=self.scanner_id):
             raise FaceError('shared_scan_stopped','Use the active shared camera source for this scan.')
         data.update(attendance_action=self.action,crossing_axis=self.axis,entry_direction=self.direction)
+
+    def camera_movement_saved(self):
+        # A camera movement updates the roster without changing the active session.
+        with self.lock:
+            self.attendance_revision += 1
 
     def attendance_changed(self):
         with self.attendance.store.lock, self.lock:

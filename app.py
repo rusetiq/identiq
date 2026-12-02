@@ -1,7 +1,8 @@
 import json
-import hashlib
 import logging
-from concurrent.futures import ThreadPoolExecutor, wait
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from hashlib import sha256
 import os
 from pathlib import Path
 import secrets
@@ -11,13 +12,13 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from flask import Flask, Response, jsonify, render_template, request, send_file
+from flask import Flask, Response, g, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from shared_camera import SharedCamera
 
-from biometrics import EMBEDDING_DIMENSION, FaceEngine, FaceError, MAX_FACES, SAMPLES, Store, decode_frame, identify, identify_candidates
+from biometrics import EMBEDDING_DIMENSION, FaceEngine, FaceError, MAX_FACES, SAMPLES, Store, decode_frame, frame_fingerprint, identify, identify_candidates
 from attendance_policy import MATCH_THRESHOLD, CONFIRMATIONS, MAX_BUFFER_AGE
 from iphone import valid_name, validate_capture
 from attendance import Attendance
@@ -31,6 +32,7 @@ from startup_check import STARTUP_BLOCKED, StartupCheckError, require_startup_en
 import ssl
 
 ROOT = Path(__file__).resolve().parent
+JPEG_BURST = 'application/vnd.identiq.jpeg-burst'
 recognition_log = logging.getLogger("identiq.recognition")
 
 
@@ -80,7 +82,10 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
     app.extensions["attendance"] = attendance
     engine_lock = threading.Lock()
     frame_workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='scan-frame')
+    frame_slots = threading.BoundedSemaphore(3)
     batch_lock = threading.Lock()
+    empty_frame_lock = threading.Lock()
+    empty_frames = OrderedDict()
 
     def get_engine():
         nonlocal engine
@@ -97,8 +102,9 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
 
     def prepare_scanner():
         try:
-            get_engine()
+            scanner = get_engine()
             store.identity_snapshot()
+            scanner.warmup()
         except Exception:
             app.logger.exception("Scanner warmup failed. The next scan will retry.")
 
@@ -145,16 +151,30 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
         if request.path.startswith('/api/parent/') or request.path == '/api/staff/login':
             if request.method == 'POST' and request.headers.get('X-Portal-Request') != '1':
                 return jsonify(error='Reload the sign-in page and try again.', code='invalid_portal_request'), 403
-        if not public and not access.authenticate(request.cookies.get(cookie_name('staff')), 'staff'):
-            if request.path == '/':
-                return render_template('staff_login.html')
-            return jsonify(error='Staff sign-in required.', code='staff_required'), 401
+        if not public:
+            staff_token = request.cookies.get(cookie_name('staff'))
+            if staff_token and request.endpoint in {'recognize', 'recognize_group'}:
+                connection = store.recognition_connection()
+                connection.__enter__()
+                g.recognition_connection = connection
+            if not access.authenticate(staff_token, 'staff'):
+                if request.path == '/':
+                    return render_template('staff_login.html')
+                return jsonify(error='Staff sign-in required.', code='staff_required'), 401
         if request.method in {"POST", "DELETE", "PUT", "PATCH"} and not public:
             if not secrets.compare_digest(request.headers.get("X-Local-Token", ""), token):
                 return jsonify(error="Reload the app and try again.", code="invalid_token"), 403
 
+    @app.teardown_request
+    def close_recognition_connection(_error):
+        connection = g.pop('recognition_connection', None)
+        if connection is not None:
+            connection.__exit__(None, None, None)
+
     @app.after_request
     def headers(response):
+        if g.get('camera_movement_saved'):
+            cloud.snapshot()
         if response.status_code < 400 and request.method in {'POST', 'PATCH', 'DELETE'}:
             if request.path == '/api/people' or request.path.startswith('/api/enroll') or request.path.endswith('/profile') or request.path.startswith(('/api/attendance/', '/api/integration/attendance/')):
                 if request.method == 'DELETE' and request.path.endswith('/attendance/sessions'):
@@ -163,12 +183,6 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                     cloud.snapshot()
             elif request.method == 'DELETE' and request.path.startswith('/api/people/'):
                 cloud.enqueue('delete_people', request.path.rsplit('/', 1)[1], {})
-            elif request.path.startswith('/api/recognize'):
-                result = response.get_json(silent=True) or {}
-                observations = [face for scan in result.get('scans', [result])
-                                for face in scan.get('faces', [scan])]
-                if any((face.get('attendance') or {}).get('newly_moved') or (face.get('attendance') or {}).get('newly_present') for face in observations):
-                    cloud.snapshot()
         if response.status_code<400 and request.method in {"POST","PATCH","DELETE"} and request.path.startswith(("/api/attendance/", "/api/integration/attendance/")):
             shared.attendance_changed()
         public_asset = (request.endpoint == 'static' and response.status_code in (200,304)
@@ -224,13 +238,21 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
             if not isinstance(first,str) or len(first)>8192:return
             hello=json.loads(first)
             if not isinstance(hello,dict) or hello.get('type')!='hello' or not isinstance(hello.get('token'),str) or not secrets.compare_digest(hello['token'],token):return
-            client=shared.connect();last_state=None;last_frame=-1;last_auth=0
+            paced = hello.get('preview_ack') is True
+            client=shared.connect(preview=not paced or hello.get('preview') is True)
+            last_state=None;last_frame=-1;last_auth=0
+            awaiting_decode=False
+            watch_frames=False
             while True:
                 if time.monotonic()-last_auth>=1:
                     if not access.authenticate(request.cookies.get(cookie_name('staff')),'staff'):
                         ws.send(json.dumps({'type':'auth_required'}));break
                     last_auth=time.monotonic()
-                incoming=ws.receive(timeout=.2 if shared.ready else 1)
+                if paced and watch_frames and not awaiting_decode:
+                    shared.wait_for_frame(last_frame)
+                    incoming=ws.receive(timeout=0)
+                else:
+                    incoming=ws.receive(timeout=.2 if shared.ready else 1)
                 if incoming is not None:
                     try:
                         if isinstance(incoming,bytes):shared.publish(client,incoming)
@@ -238,16 +260,20 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                             message=json.loads(incoming)
                             if not isinstance(message,dict):raise FaceError('invalid_shared_command','Send a camera action.')
                             if message.get('type')=='heartbeat':ws.send(json.dumps({'type':'pong'}))
+                            elif paced and message.get('type')=='preview_decoded':awaiting_decode=False
                             else:shared.command(client,message)
                         else:raise FaceError('invalid_shared_command','Camera action is too large.')
                     except (ValueError,FaceError) as error:
                         ws.send(json.dumps({'type':'error','message':str(error),'code':getattr(error,'code','invalid_message')}))
                 snapshot=shared.snapshot(client)
+                snapshot['preview_ack']=paced
                 signature=(snapshot['revision'],snapshot['attendance_revision'])
                 if signature!=last_state:ws.send(json.dumps(snapshot));last_state=signature
                 sequence,frame=shared.latest()
-                if client!=shared.source and frame and sequence!=last_frame:
+                watch_frames=(snapshot['ready'] and snapshot['source_id']!=client and snapshot['preview_enabled'])
+                if watch_frames and not awaiting_decode and frame and sequence!=last_frame:
                     ws.send(frame);last_frame=sequence
+                    awaiting_decode=paced
         except (ConnectionClosed,ValueError,FaceError):
             pass
         finally:
@@ -321,8 +347,26 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
             raise FaceError("invalid_request", "Send a JSON object.")
         return data
 
+    def frame_metadata():
+        metadata = request.headers.get('X-Identiq-Frame', '')
+        if not metadata or len(metadata) > 4096:
+            raise FaceError('invalid_request', 'Send valid frame metadata.')
+        try:
+            data = json.loads(metadata)
+        except json.JSONDecodeError as error:
+            raise FaceError('invalid_request', 'Send valid frame metadata.') from error
+        if not isinstance(data, dict) or {'image', 'images'} & data.keys():
+            raise FaceError('invalid_request', 'Send valid frame metadata.')
+        return data
+
     def frame_payload(*, batch=False):
-        """Accept compact multipart camera frames while retaining JSON clients."""
+        """Accept binary camera frames and retain multipart and JSON clients."""
+        if request.mimetype == 'image/jpeg':
+            data = frame_metadata()
+            if 'capture_ages_ms' in data:
+                raise FaceError('invalid_request', 'Send metadata for one frame.')
+            data['image'] = request.stream.read(2_000_001)
+            return data
         if request.mimetype == 'multipart/form-data':
             try:
                 data=json.loads(request.form.get('payload','{}'))
@@ -339,11 +383,6 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                 raise FaceError('invalid_request', 'Send a capture age for each frame.')
             return data
         return payload()
-
-    def frame_fingerprint(frame):
-        # Hash decoded pixels so changing JPEG metadata cannot make the same
-        # camera image count as an independent confirmation.
-        return hashlib.sha256(memoryview(frame)).hexdigest()
 
     @app.get('/parents')
     def parent_page():
@@ -518,14 +557,50 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                 shared.guard(data)
                 tracking=attendance.observe(session_id,scanner_id,{**recognition,'box':box,'quality':analysis.get('quality',{})},action=data.get('attendance_action','check_in'),axis=data.get('crossing_axis','x'),direction=data.get('entry_direction','positive'),
                     frame_id=frame_id,received_at=received_at,capture_age_ms=data.get('capture_age_ms'))
-            if tracking.get('newly_moved'):shared.attendance_changed()
+            if tracking.get('newly_moved'):
+                g.camera_movement_saved = True
+                shared.camera_movement_saved()
         return jsonify(**recognition, box=box, landmarks=analysis.get("landmarks", []), quality=analysis.get("quality", {}), threshold=MATCH_THRESHOLD, attendance=tracking,
                        processing_ms=round((time.perf_counter()-processing_started)*1000,1))
 
-    def identify_group(image, detector, for_attendance):
-        frame = decode_frame(image)
+    def extract_group(frame, detector, for_attendance):
         result = detector.extract_attendance_group(frame) if for_attendance else detector.extract_group(frame)
-        matches = iter(identify_candidates(candidates) for candidates in store.candidates_batch([face['embedding'] for face in result['faces'] if face['status']=='ready'], top_two=True))
+        frame_id = result.pop('_frame_id', None)
+        return result, frame, frame_id
+
+    def extract_group_image(image, detector, for_attendance, validated=None):
+        key = sha256(image).digest() if for_attendance and isinstance(image, bytes) else None
+        if key is not None:
+            with empty_frame_lock:
+                now = time.monotonic()
+                while empty_frames and next(iter(empty_frames.values()))[0] <= now:
+                    empty_frames.popitem(last=False)
+                hit = empty_frames.get(key)
+            if hit is not None:
+                if validated is not None:
+                    validated.set_result(None)
+                return hit[1], None, None
+        try:
+            frame = decode_frame(image)
+        except BaseException as error:
+            if validated is not None:
+                validated.set_exception(error)
+            raise
+        if validated is not None:
+            validated.set_result(None)
+        extracted = extract_group(frame, detector, for_attendance)
+        result = extracted[0]
+        # Keep only exact, recently validated JPEG digests and no-face
+        # results. Even a cached absence must go through attendance ordering.
+        if key is not None and result.get('code') == 'no_face' and not result['faces']:
+            with empty_frame_lock:
+                empty_frames[key] = (time.monotonic() + 1.0, result)
+                empty_frames.move_to_end(key)
+                if len(empty_frames) > 16:
+                    empty_frames.popitem(last=False)
+        return extracted
+
+    def identify_group(result, matches):
         faces = []
         for face in result['faces']:
             details = {key:value for key,value in face.items() if key != 'embedding'}
@@ -542,25 +617,129 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
             if face['status'] == 'matched' and counts[face['person']['id']] > 1:
                 face['status'] = 'ambiguous'
                 face['message'] = 'Multiple faces match the same enrollment. No attendance marked for those faces.'
-        needs_evidence = for_attendance and any(face['status'] == 'matched' for face in faces)
-        return {**result, 'faces': faces}, frame_fingerprint(frame) if needs_evidence else None
+        return {**result, 'faces': faces}
+
+    def score_groups(extracted):
+        embeddings = [face['embedding'] for scan, _, _ in extracted for face in scan['faces']
+                      if face['status'] == 'ready']
+        matches = map(identify_candidates, store.candidates_batch(embeddings, top_two=True))
+        return [identify_group(scan, matches) for scan, _, _ in extracted]
+
+    def record_groups(scans, extracted, ages, data, scanner_id, received_at):
+        frame_ids = [(frame_id or frame_fingerprint(frame))
+                     if any(face['status'] == 'matched' for face in scan['faces']) else None
+                     for scan, (_, frame, frame_id) in zip(scans, extracted)]
+        moved = False
+        with store.lock, shared.lock:
+            shared.guard(data)
+            for scan, frame_id, age in zip(scans, frame_ids, ages):
+                updates = attendance.observe_group(
+                    data['attendance_session_id'], scanner_id, scan['faces'], data.get('attendance_action', 'check_in'),
+                    data.get('crossing_axis', 'x'), data.get('entry_direction', 'positive'),
+                    frame_id=frame_id, received_at=received_at, capture_age_ms=age)
+                for face, update in zip(scan['faces'], updates):
+                    face['attendance'] = update
+                moved |= any(update.get('newly_moved') for update in updates)
+                scan['retry_after_ms'] = min(
+                    (update['retry_after_ms'] for update in updates if update['status'] in
+                     ('confirming', 'tracking', 'present', 'checked_out')),
+                    default=500 if scan['faces'] else 600)
+        if moved:
+            shared.camera_movement_saved()
+        return moved
+
+    def submit_frames(task, values, *args):
+        futures = []
+        for value in values:
+            frame_slots.acquire()
+            try:
+                future = frame_workers.submit(task, value, *args)
+            except BaseException:
+                frame_slots.release()
+                raise
+            future.add_done_callback(lambda _: frame_slots.release())
+            futures.append(future)
+        return futures
+
+    def read_priority_burst(sizes, detector, started):
+        validations, frames = [], []
+        by_jpeg = {}
+        try:
+            for size in sizes:
+                image = request.stream.read(size)
+                if len(image) != size:
+                    raise FaceError('invalid_request', 'Camera burst ended before all frames arrived.')
+                future = by_jpeg.get(image)
+                if future is None:
+                    validated = Future()
+                    validations.append(validated)
+                    future, = submit_frames(extract_group_image, [image], detector, True, validated)
+                    by_jpeg[image] = future
+                # Still apply every capture in order. Attendance checks decoded
+                # frame fingerprints before counting distinct evidence.
+                frames.append(future)
+            upload_ms = round((time.perf_counter() - started) * 1000, 1)
+            # Every image must decode before any result from the burst can save.
+            for validated in validations:
+                validated.result()
+            return frames, upload_ms
+        except BaseException:
+            for future in frames:
+                future.cancel()
+            raise
+
+    def scan_result(scan, started, upload_ms):
+        return {**scan, 'threshold': MATCH_THRESHOLD,
+                'processing_ms': round((time.perf_counter() - started) * 1000, 1),
+                'upload_ms': upload_ms,
+                'retry_after_ms': scan.get('retry_after_ms', 650)}
+
+    def prioritized_results(futures, ages, data, scanner_id, received_at):
+        for future, age in zip(futures, ages):
+            extracted = [future.result()]
+            scans = score_groups(extracted)
+            moved = record_groups(scans, extracted, [age], data, scanner_id, received_at)
+            yield scans[0], moved
+
+    def stream_check_ins(futures, ages, data, scanner_id, received_at, started, upload_ms):
+        moved = False
+        with store.recognition_connection():
+            try:
+                for scan, saved in prioritized_results(futures, ages, data, scanner_id, received_at):
+                    moved |= saved
+                    yield app.json.dumps({'scan': scan_result(scan, started, upload_ms)}) + '\n'
+            except FaceError as error:
+                attendance.reset(data['attendance_session_id'], scanner_id, received_at=received_at)
+                yield app.json.dumps({'error': str(error), 'code': error.code}) + '\n'
+                return
+            finally:
+                for future in futures:
+                    future.cancel()
+                if moved:
+                    cloud.snapshot()
+        yield '{"done":true}\n'
 
     @app.post('/api/recognize/group')
     def recognize_group():
         processing_started = time.perf_counter()
         received_at = attendance.clock()
-        data = frame_payload(batch=True)
+        packed = request.mimetype == JPEG_BURST
+        data = frame_metadata() if packed else frame_payload(batch=True)
+        upload_ms = round((time.perf_counter() - processing_started) * 1000, 1)
         if data.get('person_id') is not None:
             raise FaceError('invalid_person', 'Selected-person verification requires one face. Use the single-face scanner.')
         session_id = data.get('attendance_session_id')
-        is_batch = 'capture_ages_ms' in data or 'images' in data
+        is_batch = packed or 'capture_ages_ms' in data or 'images' in data
         if is_batch:
-            images, ages = data.get('images'), data.get('capture_ages_ms')
+            images, ages = data.get('image_sizes' if packed else 'images'), data.get('capture_ages_ms')
             if (session_id is None or not isinstance(images, list) or not 2 <= len(images) <= 3
                     or not isinstance(ages, list) or len(ages) != len(images)
                     or any(type(age) not in (int, float) or not 0 <= age <= MAX_BUFFER_AGE * 1000 for age in ages)
                     or any(older <= newer for older, newer in zip(ages, ages[1:]))):
                 raise FaceError('invalid_request', 'Send two or three attendance frames in capture order.')
+            if packed and (any(type(size) is not int or not 1 <= size <= 2_000_000 for size in images)
+                           or request.content_length != sum(images)):
+                raise FaceError('invalid_request', 'Send the exact JPEG size for each frame.')
         else:
             images, ages = [data.get('image')], [data.get('capture_age_ms')]
 
@@ -571,38 +750,56 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                 shared.guard(data)
         try:
             detector = get_engine()
-            if is_batch:
-                # Limit outstanding frame work across batches. Read futures in capture order.
+            prioritize_check_in = (is_batch and attendance.rapid_capture and
+                                   data.get('attendance_action', 'check_in') == 'check_in')
+            if packed:
+                if not prioritize_check_in:
+                    raise FaceError('invalid_request', 'Packed frames require rapid camera check-in.')
+                futures, upload_ms = read_priority_burst(images, detector, processing_started)
+            elif is_batch:
+                # Serialize submission, not replies. A slow reader holds no inference slots.
                 with batch_lock:
-                    futures = [frame_workers.submit(identify_group, image, detector, True) for image in images]
-                    try:
-                        scans = [future.result() for future in futures]
-                    finally:
-                        wait(futures)
+                    if prioritize_check_in:
+                        # Reject an invalid image anywhere in the burst before any write.
+                        decodes = submit_frames(decode_frame, images)
+                        oldest = []
+                        try:
+                            # Give the first capture a head start while the other JPEGs decode.
+                            oldest = submit_frames(extract_group, [decodes[0].result()], detector, True)
+                            frames = [future.result() for future in decodes[1:]]
+                        except BaseException:
+                            for future in oldest:
+                                future.cancel()
+                            raise
+                        finally:
+                            wait(decodes)
+                        futures = oldest + submit_frames(extract_group, frames, detector, True)
+                    else:
+                        futures = submit_frames(extract_group_image, images, detector, True)
+            if is_batch:
+                if prioritize_check_in and any(kind == 'application/x-ndjson' and quality > 0
+                                               for kind, quality in request.accept_mimetypes):
+                    return Response(stream_check_ins(futures, ages, data, scanner_id, received_at, processing_started, upload_ms),
+                                    mimetype='application/x-ndjson', headers={'X-Accel-Buffering': 'no'})
+                try:
+                    if prioritize_check_in:
+                        scans = []
+                        for scan, moved in prioritized_results(futures, ages, data, scanner_id, received_at):
+                            if moved:
+                                g.camera_movement_saved = True
+                            scans.append(scan)
+                    else:
+                        extracted = [future.result() for future in futures]
+                finally:
+                    wait(futures)
             else:
-                scans = [identify_group(images[0], detector, session_id is not None)]
+                extracted = [extract_group_image(images[0], detector, session_id is not None)]
 
-            moved = False
-            if session_id is not None:
-                with store.lock, shared.lock:
-                    shared.guard(data)
-                    for (scan, frame_id), age in zip(scans, ages):
-                        updates = attendance.observe_group(
-                            session_id, scanner_id, scan['faces'], data.get('attendance_action', 'check_in'),
-                            data.get('crossing_axis', 'x'), data.get('entry_direction', 'positive'),
-                            frame_id=frame_id, received_at=received_at, capture_age_ms=age)
-                        for face, update in zip(scan['faces'], updates):
-                            face['attendance'] = update
-                        moved |= any(update.get('newly_moved') for update in updates)
-                        scan['retry_after_ms'] = min(
-                            (update['retry_after_ms'] for update in updates if update['status'] in
-                             ('confirming', 'tracking', 'present', 'checked_out')),
-                            default=500 if scan['faces'] else 600)
-                if moved:
-                    shared.attendance_changed()
-            processing_ms = round((time.perf_counter() - processing_started) * 1000, 1)
-            results = [{**scan, 'threshold': MATCH_THRESHOLD, 'processing_ms': processing_ms,
-                        'retry_after_ms': scan.get('retry_after_ms', 650)} for scan, _ in scans]
+            if not prioritize_check_in:
+                scans = score_groups(extracted)
+                if session_id is not None and record_groups(scans, extracted, ages, data, scanner_id, received_at):
+                    g.camera_movement_saved = True
+            results = [scan_result(scan, processing_started, upload_ms) for scan in scans]
             return jsonify(scans=results) if is_batch else jsonify(results[0])
         except FaceError:
             if session_id is not None:
@@ -635,10 +832,13 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
         selected = request.args.get('session_id')
         if selected is not None and (len(selected) > 18 or not selected.isascii() or not selected.isdecimal() or int(selected) < 1):
             raise FaceError('invalid_session', 'Choose a valid attendance session.')
-        with store.lock:
-            sessions = attendance.sessions(include_counts=request.args.get('history') != 'compact')
-            session_id = int(selected) if selected is not None else next((s['id'] for s in sessions if s['status']=='active'), sessions[0]['id'] if sessions else None)
-            detail = attendance.detail(session_id) if session_id is not None else None
+        movement_after = request.args.get('movement_after', type=int)
+        if movement_after is not None and not 0 <= movement_after <= 2**63 - 1:
+            movement_after = None
+        sessions, detail = attendance.overview(int(selected) if selected is not None else None,
+                                               include_counts=request.args.get('history') != 'compact',
+                                               roster_base=request.args.get('roster_base'),
+                                               movement_after=movement_after)
         return jsonify(sessions=sessions, session=detail)
 
     @app.delete('/api/attendance/sessions')

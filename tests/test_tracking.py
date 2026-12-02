@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from biometrics import FaceEngine, FaceError
+from biometrics import FaceEngine, FaceError, _merge_face_detections
 from test_app import setup, image
 
 
@@ -16,9 +16,9 @@ class Detector:
 
 def engine(faces):
     result = FaceEngine.__new__(FaceEngine)
-    result._detector_lock = result._detail_lock = threading.Lock()
+    result._detector_lock = result._compact_lock = result._detail_lock = threading.Lock()
     result._embedding_slots = threading.BoundedSemaphore(2)
-    result.detector = result.detail_detector = Detector(faces)
+    result.detector = result.compact_detector = result.detail_detector = Detector(faces)
     return result
 
 
@@ -111,6 +111,7 @@ def test_face_box_outside_frame_cannot_use_unrelated_image_pixels(x, y):
 def test_group_detection_uses_the_full_resolution_pass_for_small_faces():
     detector = engine(None)
     picture = np.zeros((720,1280,3), np.uint8)
+    picture[1:80, 1:80] = 6
     calls = []
     small = face(100)
     def detect_at_size(image, side):
@@ -120,6 +121,15 @@ def test_group_detection_uses_the_full_resolution_pass_for_small_faces():
     found = detector._detect(picture, max_side=960, far=True)
     assert calls == [960, 1280]
     assert len(found) == 1  # The same face in both passes is deduplicated.
+
+
+def test_merge_preserves_detail_ties_and_does_not_suppress_through_removed_boxes():
+    candidates = np.repeat(face(100), 4, axis=0)
+    candidates[:, 0] = [0, 0, 20, 40]
+    candidates[:, 14] = [.94, .94, .93, .92]
+    candidates[1, 4:14] = 0
+    merged = _merge_face_detections(candidates[:1], candidates[1:])
+    np.testing.assert_array_equal(merged, candidates[[0, 3]])
 
 
 @pytest.mark.parametrize('size,minimum_fraction', [(40, 0), (80, .2)])
@@ -188,8 +198,10 @@ def test_distant_detection_uses_full_camera_detail_but_never_upscales():
         calls.append(side)
         return np.empty((0,15), dtype=np.float32)
     detector._detect_at_size = detect_at_size
-    detector._detect(np.zeros((1080,1920,3),np.uint8),max_side=960,far=True)
+    picture = np.zeros((1080, 1920, 3), np.uint8)
+    picture[1:80, 1:80] = 6
+    detector._detect(picture, max_side=960, far=True)
     assert calls == [960,1920]
     calls.clear()
-    detector._detect(np.zeros((480,640,3),np.uint8),max_side=960,far=True)
+    detector._detect(picture[:480, :640], max_side=960, far=True)
     assert calls == [960]
