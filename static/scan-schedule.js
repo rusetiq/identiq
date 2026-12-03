@@ -76,6 +76,11 @@ window.IdentiqScan = (() => {
     };
     return {
       push(frame) {
+        // When someone enters, give their full scene priority over queued
+        // compact views of the empty doorway. Preserve provisional evidence.
+        if (frame.enteredScene && !targets.length) {
+          while (warmup[0]?.stillEmpty) warmup.shift();
+        }
         warmup=prune([...warmup,frame],frame.capturedAt);
         for(const id of targets)queues.set(id,prune([...(queues.get(id)||[]),frame],frame.capturedAt));
       },
@@ -226,7 +231,7 @@ window.IdentiqScan = (() => {
     };
   }
   function captureSize(rapidCheckIn = false) {
-    let sampleScene = null, fullUntil = -Infinity, enteredScene = false;
+    let sampleScene = null, fullUntil = -Infinity, enteredScene = false, stillEmpty = false;
     let firstCaptureAt = null, awaitingFirst = rapidCheckIn;
     let size = 1920, lastFull = -Infinity, slowFullScan = false, needsDetail = false, quickProbe = false;
     return {
@@ -272,7 +277,7 @@ window.IdentiqScan = (() => {
         }
       },
       next(now, video, cameraFrame) {
-        enteredScene = false;
+        enteredScene = stillEmpty = false;
         const canSample = Math.max(video?.videoWidth || 0, video?.videoHeight || 0) > 512;
         // The first HD search can take several camera frames on a slower CPU.
         // Keep its full frame and avoid filling the entire pending queue with
@@ -292,7 +297,13 @@ window.IdentiqScan = (() => {
             enteredScene = change === 'motion';
             if (enteredScene) fullUntil = now + 85;
             // At 512 pixels the server can search an idle frame in one YuNet pass.
-            if (change === 'still' && now - lastFull < 100) return 512;
+            // On a busy CPU, let compact searches cover an unchanged scene
+            // between full-resolution sweeps. Motion still requests HD immediately.
+            const sweepInterval = slowFullScan ? 250 : 100;
+            if (change === 'still' && now - lastFull < sweepInterval) {
+              stillEmpty = !awaitingFirst;
+              return 512;
+            }
             lastFull = now;
             return 1920;
           }
@@ -307,6 +318,8 @@ window.IdentiqScan = (() => {
         lastFull = now;
         return 1920;
       },
+      watchingEntry(now) { return !!sampleScene && !awaitingFirst && now >= fullUntil; },
+      get stillEmpty() { return stillEmpty; },
       get enteredScene() { return enteredScene; },
       jpegQuality() { return needsDetail ? .9 : .78; },
       reset() {
@@ -314,13 +327,13 @@ window.IdentiqScan = (() => {
         awaitingFirst = rapidCheckIn;
         sampleScene = null;
         fullUntil = -Infinity;
-        enteredScene = false;
+        enteredScene = stillEmpty = false;
         size = 1920;
         slowFullScan = needsDetail = quickProbe = false;
       },
     };
   }
-  function adaptiveJpeg(signal) {
+  function adaptiveJpeg(signal, minWorkerSide = 1280) {
     if (typeof Worker !== 'function' || typeof createImageBitmap !== 'function') return null;
     let worker, ready = false, disabled = false, finishJob, useWorkerUntil = 0;
     const nativeStarts = new Set();
@@ -332,10 +345,11 @@ window.IdentiqScan = (() => {
     };
     signal.addEventListener('abort', disable, {once:true});
     return (video, width, height, quality, nativeEncode) => {
-      if (disabled || Math.max(width, height) < 1280) return nativeEncode();
+      if (disabled || Math.max(width, height) < minWorkerSide) return nativeEncode();
       const started = performance.now();
       const oldestStart = nativeStarts.values().next().value;
-      if (started < useWorkerUntil || started - oldestStart >= 32) {
+      const directFrame = typeof VideoFrame === 'function' && video instanceof VideoFrame;
+      if (directFrame || started < useWorkerUntil || started - oldestStart >= 32) {
         if (!worker) {
           try {
             worker = new Worker('/static/scan-encoder.js');
@@ -351,14 +365,22 @@ window.IdentiqScan = (() => {
         if (!disabled && ready && !finishJob) {
           return new Promise(resolve => {
             finishJob = resolve;
-            let snapshot;
-            try { snapshot = createImageBitmap(video); }
-            catch (error) { disable(); return; }
-            snapshot.then(bitmap => {
+            const failed = () => {
+              // A direct transfer fails synchronously while the camera still
+              // owns the original frame. Capture that same frame natively.
+              finishJob = null;
+              disable();
+              resolve(directFrame ? nativeEncode() : undefined);
+            };
+            const submit = bitmap => {
               if (disabled) { bitmap.close(); return; }
               try { worker.postMessage({bitmap, width, height, quality}, [bitmap]); }
-              catch (error) { bitmap.close(); disable(); }
-            }, disable);
+              catch (error) { bitmap.close(); failed(); }
+            };
+            try {
+              if (directFrame) submit(video.clone());
+              else createImageBitmap(video).then(submit, failed);
+            } catch (error) { failed(); }
           });
         }
       }

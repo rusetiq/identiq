@@ -65,7 +65,7 @@ def test_cpu_override_avoids_accelerated_session(tmp_path, monkeypatch):
     assert biometrics._recognizer_for_device(tmp_path/'unused',tmp_path/'cache')==(cpu,False)
 
 
-@pytest.mark.parametrize('available, threads', [(None, 1), (1, 1), (6, 3), (10, 5), (20, 5)])
+@pytest.mark.parametrize('available, threads', [(None, 1), (1, 1), (4, 3), (5, 3), (6, 3), (10, 5), (20, 5)])
 def test_cpu_inference_respects_process_cpu_count(monkeypatch, available, threads):
     monkeypatch.setattr(biometrics.os, 'process_cpu_count', lambda: available, raising=False)
     monkeypatch.setattr(biometrics.ort, 'InferenceSession', lambda path, sess_options, providers: sess_options)

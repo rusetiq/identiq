@@ -80,8 +80,10 @@ class FaceTracker {
     if(!video.videoWidth || !canvas.clientWidth) return;
     const width=Math.round(canvas.clientWidth*devicePixelRatio),height=Math.round(canvas.clientHeight*devicePixelRatio);
     if(canvas.width!==width || canvas.height!==height) {canvas.width=width;canvas.height=height;}
-    const ctx=canvas.getContext('2d');ctx.clearRect(0,0,width,height);
+    const ctx=canvas.getContext('2d');
+    if(this.overlayHasContent!==false)ctx.clearRect(0,0,width,height);
     const guide=this.guide();
+    this.overlayHasContent=!!guide;
     if(guide){
       ctx.save();ctx.strokeStyle='rgba(255,255,255,.8)';ctx.lineWidth=2*devicePixelRatio;ctx.setLineDash([8*devicePixelRatio,8*devicePixelRatio]);ctx.beginPath();
       if(guide.axis==='x'){ctx.moveTo(width/2,0);ctx.lineTo(width/2,height);}else{ctx.moveTo(0,height/2);ctx.lineTo(width,height/2);}ctx.stroke();ctx.setLineDash([]);
@@ -97,6 +99,7 @@ class FaceTracker {
     for(const region of regions) {
       if(["unknown","empty"].includes(region.status))continue;
       const box=region.box;if(!box) continue;
+      this.overlayHasContent=true;
       const [bx,by,bw,bh]=box,[x,y]=point({x:bx+bw,y:by}),w=bw*video.videoWidth*scale,h=bh*video.videoHeight*scale,length=Math.min(w,h)*.15;
       ctx.strokeStyle=region.matched?'#8ff0b6':['adjust','unknown','ambiguous','empty'].includes(region.status)?'#efcd83':color;ctx.lineWidth=2*devicePixelRatio;
       for(const[cx,cy,sx,sy]of[[x,y,1,1],[x+w,y,-1,1],[x,y+h,1,-1],[x+w,y+h,-1,-1]]){
@@ -125,12 +128,13 @@ class FaceTracker {
         for(const p of anchors){ctx.beginPath();ctx.arc(...point(p),3*devicePixelRatio,0,2*Math.PI);ctx.fill();}
       }
     }
+    if(count)this.overlayHasContent=true;
     canvas.dataset.landmarkCount=String(count);
   }
   stop() {
     this.cancelRender();
     this.running=false;this.generation++;this.analysis=null;this.readyStreak=0;this.box=null;this.matched=false;this.highlights=[];
-    this.canvas.getContext('2d').clearRect(0,0,this.canvas.width,this.canvas.height);this.canvas.dataset.landmarkCount='0';this.canvas.dataset.faceCount='0';
+    this.canvas.getContext('2d').clearRect(0,0,this.canvas.width,this.canvas.height);this.overlayHasContent=false;this.canvas.dataset.landmarkCount='0';this.canvas.dataset.faceCount='0';
     this.status(null);
   }
 }

@@ -4,7 +4,7 @@ class SharedRoom {
     this.socket=null;this.snapshot=null;this.applying=false;this.connected=false;this.previewUrl=null;
     this.lastAttendance=-1;this.lastEpoch=-1;this.uploadTimer=null;this.canvas=document.createElement('canvas');
     this.retry=null;this.closed=false;this.failures=0;this.shareIntent=false;this.resumeKey=null;this.restoreSession=null;
-    this.recovering=false;this.connecting=false;this.claimPending=false;this.encoding=false;this.lastUpload=0;
+    this.recovering=false;this.connecting=false;this.claimPending=false;this.encoding=false;this.lastUpload=0;this.previewController=null;
     $('share-camera').onclick=()=>{if(this.send({type:'claim',action:state.movementMode,axis:$('crossing-axis').value,direction:$('entry-direction').value}))this.shareIntent=true;};
     $('stop-sharing').onclick=()=>this.release();
     window.addEventListener('offline',()=>{connectionStatus('socket',true);clearTimeout(this.retry);this.socket?.close();});
@@ -14,7 +14,8 @@ class SharedRoom {
     this.connect();
   }
   get source(){return !!this.snapshot?.source_id && this.snapshot.source_id===this.snapshot.client_id;}
-  shutdown(){this.closed=true;clearTimeout(this.retry);clearInterval(this.uploadTimer);clearInterval(this.heartbeat);this.socket?.close();this.clearPreview();}
+  stopPreviewEncoder(){this.previewController?.abort();this.previewController=null;this.previewEncoder=null;}
+  shutdown(){this.stopPreviewEncoder();this.closed=true;clearTimeout(this.retry);clearInterval(this.uploadTimer);clearInterval(this.heartbeat);this.socket?.close();this.clearPreview();}
   schedule(){
     if(this.closed || this.retry || navigator.onLine===false)return;
     const delay=Math.min(15000,500*2**Math.min(this.failures++,5))*(.85+Math.random()*.3);
@@ -57,6 +58,7 @@ class SharedRoom {
     socket.onerror=()=>socket.close();
     socket.onclose=()=>{
       clearTimeout(deadline);if(this.socket!==socket)return;
+      this.stopPreviewEncoder();
       if(this.source && this.shareIntent){this.shareIntent=!!state.stream;this.resumeKey=this.snapshot.source_key;this.restoreSession=this.snapshot.armed?this.snapshot.session_id:null;}
       this.recovering=this.shareIntent;this.claimPending=false;this.connected=false;this.connecting=false;
       this.lastAttendance=-1;
@@ -84,7 +86,7 @@ class SharedRoom {
     this.restoreSession=null;
     if(this.source && this.snapshot?.armed)this.send({type:'pause'});
   }
-  release(){this.releasing=true;this.shareIntent=false;this.recovering=false;this.restoreSession=null;this.resumeKey=null;if(this.source){clearInterval(this.uploadTimer);this.uploadTimer=null;this.send({type:'release'});}}
+  release(){this.stopPreviewEncoder();this.releasing=true;this.shareIntent=false;this.recovering=false;this.restoreSession=null;this.resumeKey=null;if(this.source){clearInterval(this.uploadTimer);this.uploadTimer=null;this.send({type:'release'});}}
   apply(message){
     const wasSource=this.source;this.snapshot=message;this.applying=true;
     if(!message.source_id)this.releasing=false;
@@ -123,15 +125,22 @@ class SharedRoom {
   }
   previewOptions(){
     const link=navigator.connection,scan=window.IdentiqScan?.last();
+    const scanBudgetMs=state.scanning ? 150 : 1000;
     const limited=!!(link?.saveData || ['slow-2g','2g'].includes(link?.effectiveType)
       || link?.downlink>0 && link.downlink<1.5
-      || scan && Date.now()-scan.recorded_at<15000 && scan.request_ms>1000);
+      || scan && Date.now()-scan.recorded_at<15000 && scan.request_ms>scanBudgetMs);
     if(!this.snapshot?.viewers)return {interval:1000,width:160,quality:.4,limited};
     return {interval:limited ? 250 : 50,width:limited?360:480,quality:limited ? .5 : .65,limited};
   }
-  publish(){
+  prioritizeEntry(now){
+    // Let the first scan encode and start uploading before the next preview.
+    // A busy entrance must still send the viewer a recent live frame.
+    this.previewAfterEntry=now+80;
+  }
+  async publish(){
     if(!this.source || !state.stream || !this.connected || state.mode!=='attendance' || this.encoding)return;
     const options=this.previewOptions(),now=performance.now();
+    if(now<this.previewAfterEntry && this.lastUpload && now-this.lastUpload<125)return;
     if((this.lastUpload && now-this.lastUpload<options.interval-2) || this.socket.bufferedAmount>64000)return;
     const video=$('video');if(!video.videoWidth || video.readyState<2)return;
     this.lastUpload=now;
@@ -139,9 +148,23 @@ class SharedRoom {
     if(canvas.width!==width || canvas.height!==height){canvas.width=width;canvas.height=height;}
     const ctx=canvas.getContext('2d'),scale=Math.min(canvas.width/video.videoWidth,canvas.height/video.videoHeight),w=video.videoWidth*scale,h=video.videoHeight*scale;
     ctx.fillStyle='#24282e';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.save();ctx.translate(canvas.width,0);ctx.scale(-1,1);ctx.drawImage(video,(canvas.width-w)/2,(canvas.height-h)/2,w,h);ctx.restore();
-    const overlay=$('overlay');if(overlay.width && overlay.height)ctx.drawImage(overlay,0,0,canvas.width,canvas.height);
-    this.encoding=true;const socket=this.socket,key=this.resumeKey;
-    canvas.toBlob(blob=>{this.encoding=false;if(blob && this.source && this.connected && this.socket===socket && this.resumeKey===key && socket.bufferedAmount<64000)this.send(blob);},'image/jpeg',options.quality);
+    const overlay=$('overlay');if(liveTracker.overlayHasContent!==false && overlay.width && overlay.height)ctx.drawImage(overlay,0,0,canvas.width,canvas.height);
+    const socket=this.socket,key=this.resumeKey;
+    // Use the same bounded worker fallback as the scanner when native JPEG
+    // callbacks stall. Encode at most one preview at a time.
+    if(!this.previewController && this.snapshot?.viewers && window.IdentiqScan?.adaptiveJpeg){
+      this.previewController=new AbortController();
+      this.previewEncoder=window.IdentiqScan.adaptiveJpeg(this.previewController.signal,0);
+    }
+    const nativeEncode=()=>new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',options.quality));
+    this.encoding=true;
+    try{
+      const blob=await (this.previewEncoder && this.snapshot?.viewers && !options.limited
+        ? this.previewEncoder(canvas,canvas.width,canvas.height,options.quality,nativeEncode)
+        : nativeEncode());
+      if(blob && this.source && this.connected && this.socket===socket && this.resumeKey===key && socket.bufferedAmount<64000)this.send(blob);
+    }catch(error){ /* Retry with the next live frame. */ }
+    finally{this.encoding=false;}
   }
   wantsPreview(){return state.mode==='attendance' && !document.hidden;}
   subscribePreview(){

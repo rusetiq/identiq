@@ -283,9 +283,13 @@ test('an expensive empty HD scan uses small probes and immediately restores deta
   settings.observe(empty, video, 1920);
   assert.equal(settings.next(0,video),1920);
   assert.equal(settings.next(17,video),512);
+  assert.equal(settings.stillEmpty,true);
   assert.equal(settings.next(101,video),1920);
+  assert.equal(settings.stillEmpty,false);
   for (let x=0;x<4;x++) pixels[(317+x)*4] = 13;
   assert.equal(settings.next(118,video),1920);
+  assert.equal(settings.watchingEntry(119),false);
+  assert.equal(settings.stillEmpty,false);
   const atMotion = reads;
   assert.equal(settings.next(135,video),1920);
   assert.equal(reads,atMotion);
@@ -381,4 +385,65 @@ test('an unavailable pixel sampler returns to the original camera resolution sch
   assert.equal(settings.next(40,video),960);
   assert.equal(settings.next(57,video),1920);
   assert.equal(attempts,1);
+});
+
+test('an expensive HD search spaces idle sweeps but motion still triggers HD', () => {
+  const pixels = new Uint8ClampedArray(96*54*4);
+  const context = {drawImage() {}, getImageData:() => ({data:pixels.slice()})};
+  const settings = scheduling({document:{createElement:() => ({getContext:() => context})}}).captureSize(true);
+  const video = {videoWidth:1920,videoHeight:1080};
+  settings.observe({code:'no_face',faces:[],processing_ms:120},video,1920);
+  assert.equal(settings.next(0,video),1920);
+  assert.equal(settings.next(120,video),512);
+  assert.equal(settings.next(250,video),1920);
+  pixels.fill(30,0,16);
+  assert.equal(settings.next(270,video),1920);
+  assert.equal(settings.enteredScene,true);
+});
+
+test('direct encoding transfers a clone and falls back on a rejected transfer', async () => {
+  let worker, transferred, native = 0, closed = 0, rejectTransfer = false;
+  class CameraFrame {
+    clone() { return {close() { closed++; }}; }
+  }
+  class Encoder {
+    constructor() { worker = this; }
+    postMessage(job, transfer) {
+      assert.equal(job.bitmap, transfer[0]);
+      if (rejectTransfer) throw new Error('transfer unavailable');
+      transferred = job.bitmap;
+    }
+    terminate() {}
+  }
+  const scan = scheduling({Worker:Encoder, VideoFrame:CameraFrame, Promise,
+    performance:{now:() => 50}, createImageBitmap() { throw new Error('unnecessary conversion'); }});
+  const controller = new AbortController();
+  const encode = scan.adaptiveJpeg(controller.signal);
+  const original = new CameraFrame();
+  const capture = () => encode(original,1920,1080,.78,() => Promise.resolve(++native));
+  assert.equal(await capture(),1);
+  worker.onmessage({data:{ready:true}});
+  const next = capture();
+  assert.ok(transferred && transferred !== original);
+  worker.onmessage({data:{jpeg:'encoded'}});
+  assert.equal(await next,'encoded');
+  rejectTransfer = true;
+  assert.equal(await capture(),2);
+  assert.equal(closed,1);
+  controller.abort();
+});
+
+test('a new walk-by skips queued empty probes and keeps earlier face evidence', () => {
+  const buffer=scheduling().faceBuffer();
+  buffer.push({capturedAt:1,stillEmpty:true});
+  buffer.push({capturedAt:2,enteredScene:true});
+  buffer.push({capturedAt:3,stillEmpty:true});
+  buffer.push({capturedAt:4,enteredScene:true});
+  assert.equal(buffer.take(5).capturedAt,2);
+  assert.equal(buffer.take(5).capturedAt,3);
+  buffer.clear();
+  buffer.accept([{status:'matched',person:{id:4},attendance:{status:'confirming'}}],5);
+  buffer.push({capturedAt:6,stillEmpty:true});
+  buffer.push({capturedAt:7,enteredScene:true});
+  assert.equal(buffer.take(8).capturedAt,6);
 });

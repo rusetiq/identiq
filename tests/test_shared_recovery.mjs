@@ -47,6 +47,11 @@ test('shared preview reduces traffic on a slow connection and recovers after sta
   assert.equal(h.room.previewOptions().width,360);
   h.context.window.IdentiqScan={last:()=>({request_ms:1800,recorded_at:Date.now()-20000})};
   assert.equal(h.room.previewOptions().limited,false);
+  h.state.scanning=true;
+  h.context.window.IdentiqScan={last:()=>({request_ms:180,recorded_at:Date.now()})};
+  assert.equal(h.room.previewOptions().limited,true);
+  h.context.window.IdentiqScan={last:()=>({request_ms:80,recorded_at:Date.now()})};
+  assert.equal(h.room.previewOptions().limited,false);
   h.context.navigator.connection={saveData:true};
   assert.equal(h.room.previewOptions().limited,true);
 });
@@ -79,4 +84,46 @@ test('preview acknowledges decode and displays the measured frame rate',async()=
   h.context.document.hidden=true;
   h.room.showPreview(new Blob(),()=>acks++);
   assert.equal(acks,22);
+});
+
+test('shared previews allow only one encode and skip blank overlays',async()=>{
+  const h=harness();await h.flush();
+  let now=100,finish,draws=0;
+  const sent=[];
+  h.context.performance.now=()=>now;
+  h.room.connected=true;h.room.snapshot={source_id:'s',client_id:'s',viewers:1};
+  h.room.send=blob=>sent.push(blob);
+  Object.assign(h.get('video'),{videoWidth:640,videoHeight:480,readyState:2});
+  Object.assign(h.get('viewfinder'),{clientWidth:640,clientHeight:480});
+  Object.assign(h.get('overlay'),{width:640,height:480});
+  h.context.liveTracker.overlayHasContent=false;
+  h.room.canvas.getContext=()=>({fillRect(){},save(){},translate(){},scale(){},drawImage(){draws++;},restore(){}});
+  h.room.canvas.toBlob=cb=>{finish=cb;};
+  h.context.AbortController=AbortController;
+  let jobs=0;
+  h.context.window.IdentiqScan={last:()=>null,adaptiveJpeg:()=> (_canvas,_width,_height,_quality,native)=>{jobs++;return native();}};
+  h.originalPublish();
+  now+=90;h.originalPublish();
+  assert.equal(draws,1);assert.equal(jobs,1);
+  const jpeg=new Blob([Uint8Array.of(255,216,255)]);finish(jpeg);await h.flush();
+  assert.equal(sent[0],jpeg);
+  now+=3100;h.context.liveTracker.overlayHasContent=true;
+  h.originalPublish();
+  assert.equal(draws,3);
+  assert.equal(h.room.encoding,true);
+});
+
+test('shared viewer resumes even if a busy doorway keeps entering the scan priority window',async()=>{
+  const h=harness();await h.flush();
+  let now=160, reads=0;
+  h.context.performance.now=()=>now;
+  h.room.connected=true;h.room.snapshot={source_id:'s',client_id:'s',viewers:1};
+  h.room.lastUpload=100;
+  Object.defineProperty(h.get('video'),'videoWidth',{get(){reads++;return 0;}});
+  h.room.prioritizeEntry(now);
+  await h.originalPublish();
+  assert.equal(reads,0);
+  now=225;h.room.prioritizeEntry(now);
+  await h.originalPublish();
+  assert.equal(reads,1);
 });

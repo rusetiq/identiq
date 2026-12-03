@@ -443,7 +443,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
   let lastMediaTime, lastCameraTimestamp;
   const cameraFrames = rapidCheckIn && window.IdentiqScan.cameraFrames(state.stream.getVideoTracks?.()[0], scanAbort.signal,
     () => bufferFrame(undefined, 'track'));
-  let compactCanvas;
+  let compactCanvas, lastSubmittedAt = -Infinity;
   const isNewFrame = (mediaTime, videoTime = video.currentTime) => {
     const cameraFrame = cameraFrames && cameraFrames.current(performance.now());
     if (cameraFrame) return cameraFrame.timestamp !== lastCameraTimestamp;
@@ -455,6 +455,17 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     const cameraFrame = cameraFrames && cameraFrames.current(now);
     const capturedAt = cameraFrame ? cameraFrames.arrivedAt : now;
     const maxSide = captureSize.next(capturedAt, video, cameraFrame);
+    frameClock?.captured();
+    lastCapturedAt = capturedAt;
+    lastVideoTime = video.currentTime;
+    if (cameraFrame) lastCameraTimestamp = cameraFrame.timestamp;
+    if (Number.isFinite(mediaTime)) lastMediaTime = mediaTime;
+    // Keep sampling each camera frame for motion while a confirmed empty
+    // scene is stable. Periodic compact and full-frame checks still run.
+    if (frameClock && !connectionIssues.has('api') && captureSize.stillEmpty &&
+        capturedAt - lastSubmittedAt < 100) return null;
+    lastSubmittedAt = capturedAt;
+    if (sharedExecution && captureSize.enteredScene) window.sharedRoom?.prioritizeEntry?.(now);
     // Preserve the full-size backing buffer when capture briefly goes compact.
     const canvas = maxSide < 1920 && Math.max(video.videoWidth, video.videoHeight) > maxSide
       ? (compactCanvas ??= document.createElement('canvas')) : captureCanvas;
@@ -472,26 +483,27 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
       scanAbort.signal.addEventListener('abort', expire, {once:true});
       jpeg.then(data => finish(resolve, data), error => finish(reject, error));
     }) : jpeg;
-    frameClock?.captured();
-    lastCapturedAt = capturedAt;
-    lastVideoTime = video.currentTime;
-    if (cameraFrame) lastCameraTimestamp = cameraFrame.timestamp;
-    if (Number.isFinite(mediaTime)) lastMediaTime = mediaTime;
-    return {image, capturedAt, maxSide, enteredScene:captureSize.enteredScene};
+    return {image, capturedAt, maxSide, enteredScene:captureSize.enteredScene, stillEmpty:captureSize.stillEmpty};
   };
-  let bufferEncodings = 0;
+  let bufferEncodings = 0, prioritizeEntryUntil = -Infinity;
   const captureIntervalMs = state.attendanceCaptureIntervalMs || 205;
   async function bufferFrame(mediaTime, origin = 'display') {
     if (!state.scanning || generation !== state.generation || !state.stream || connectionIssues.has('api')) return;
-    const sinceCapture = performance.now() - lastCapturedAt;
+    const now = performance.now();
+    // One queued frame can confirm a provisional entry. Leave CPU time for
+    // the entry already being recognized before encoding further backups.
+    if (now < prioritizeEntryUntil && pendingFrames.has(now)) return;
+    const sinceCapture = now - lastCapturedAt;
     const late = rapidCheckIn && sinceCapture >= captureIntervalMs * 2;
-    if (bufferEncodings >= (late ? 2 : 1)) return;
-    if (sinceCapture < captureIntervalMs - Math.min(15, captureIntervalMs / 4)) return;
+    const watchEntry = origin === 'track' && rapidCheckIn && captureSize.watchingEntry(now);
+    if (bufferEncodings >= (late || watchEntry ? 2 : 1)) return;
+    if (!watchEntry && sinceCapture < captureIntervalMs - Math.min(15, captureIntervalMs / 4)) return;
     const videoTime = video.currentTime;
     if (!isNewFrame(mediaTime, videoTime)) return;
     if (origin === 'timer' && (!late || !Number.isFinite(videoTime))) return;
     try {
       const captured = captureFresh(mediaTime);
+      if (!captured) return;
       captured.encoding = captured.image instanceof Promise;
       pendingFrames.push(captured);
       if (origin !== 'display') frameClock?.buffered();
@@ -513,7 +525,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     if (!connectionIssues.has('api')) return;
     try {
       const captured = captureFresh();
-      const image = await captured.image;
+      const image = await captured?.image;
       if (image && generation === state.generation) await saveOfflineAttendance(attendancePayload(image, Math.max(0, performance.now() - captured.capturedAt)));
     } catch (error) { }
   }, 1000) : null;
@@ -543,6 +555,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
             continue;
           }
           captured ??= captureFresh(mediaTime);
+          if (!captured) continue;
         }
         capturedAt = captured.capturedAt;
         const dequeueAt = performance.now();
@@ -598,8 +611,11 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
             rendered++;
           };
         }
+        if (rapidCheckIn && captures.some(frame => frame.enteredScene))
+          prioritizeEntryUntil = performance.now() + 80;
         const response = await apiFrame(group ? "/api/recognize/group" : "/api/recognize", upload, scanAbort.signal, onScan);
         if (!state.scanning || generation !== state.generation) break;
+        prioritizeEntryUntil = -Infinity;
         const scans = response.scans || [response];
         const data = scans.at(-1);
         if (attendanceSessionId) uploadBudget.observe(data.upload_ms, images);

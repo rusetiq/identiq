@@ -142,7 +142,8 @@ def _cpu_recognizer(model_path):
     options = ort.SessionOptions()
     # Share a small pool between inference calls and leave capacity for YuNet
     # and concurrent requests. Idle inference workers should yield to them.
-    options.intra_op_num_threads = max(1, min(5, _available_cpu_count() // 2))
+    cpus = _available_cpu_count()
+    options.intra_op_num_threads = 3 if cpus in (4, 5) else max(1, min(5, cpus // 2))
     options.inter_op_num_threads = 1
     options.add_session_config_entry('session.intra_op.allow_spinning', '0')
     # Each ArcFace invocation receives one aligned crop, including group scans.
