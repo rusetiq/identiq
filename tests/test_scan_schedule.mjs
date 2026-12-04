@@ -479,3 +479,23 @@ test('a buffered empty frame covers only recent probes of equal or lower detail'
   buffer.push({capturedAt:360,enteredScene:true,maxSide:1920});
   assert.equal(buffer.hasRecentIdle(370,512),false);
 });
+
+test('fresh idle uploads preserve the first motion frame and established confirmation order', () => {
+  const buffer = scheduling().faceBuffer();
+  const still = capturedAt => ({capturedAt, sampledStill:true});
+  buffer.push(still(1));
+  buffer.push(still(2));
+  assert.equal(buffer.take(3, false, true).capturedAt, 2);
+  assert.equal(buffer.take(3), null);
+
+  buffer.push(still(4));
+  buffer.push({capturedAt:5, enteredScene:true});
+  buffer.push(still(6));
+  assert.equal(buffer.take(7, false, true).capturedAt, 5);
+  assert.equal(buffer.take(7).capturedAt, 6);
+
+  buffer.accept([{status:'matched', person:{id:1}, attendance:{status:'confirming'}}], 8);
+  buffer.push(still(9));
+  buffer.push(still(10));
+  assert.equal(buffer.take(11, false, true).capturedAt, 9);
+});
