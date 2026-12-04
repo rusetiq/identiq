@@ -36,7 +36,7 @@ window.IdentiqScan = (() => {
     };
   }
   function uploadBudget() {
-    let msPerByte = 0;
+    let msPerByte = 0, constrained = false;
     const size = image => {
       if (Number.isFinite(image?.size)) return image.size;
       if (typeof image === 'string' && image.startsWith('data:image/jpeg;base64,'))
@@ -48,10 +48,14 @@ window.IdentiqScan = (() => {
       observe(uploadMs, images) {
         const total = bytes(images);
         if (total > 0 && Number.isFinite(uploadMs) && uploadMs >= 0) {
+          // Use body transfer time from larger frames. Renderer scheduling
+          // and inference delays can be high even on a fast local connection.
+          if (total / images.length >= 48000) constrained = uploadMs / images.length >= 50;
           const measured = uploadMs / total;
           msPerByte = msPerByte ? .5 * (msPerByte + measured) : measured;
         }
       },
+      get constrained() { return constrained; },
       allows(queued, next) {
         const queuedBytes = bytes(queued), nextBytes = size(next);
         // Keep short uploads together. For a large oldest frame, avoid adding
@@ -105,6 +109,9 @@ window.IdentiqScan = (() => {
           warmup=warmup.filter(item=>item.capturedAt>oldest.capturedAt);
         }
         return oldest;
+      },
+      hasRecentIdle(now, size) {
+        return warmup.some(frame => frame.stillEmpty && frame.maxSide >= size && now - frame.capturedAt < 250);
       },
       has(now){return prune(warmup,now).length>0 || [...queues.values()].some(items=>prune(items,now).length>0);},
       clear(){queues.clear();warmup=[];targets=[];},
@@ -235,16 +242,16 @@ window.IdentiqScan = (() => {
     let firstCaptureAt = null, awaitingFirst = rapidCheckIn;
     let size = 1920, lastFull = -Infinity, slowFullScan = false, needsDetail = false, quickProbe = false;
     return {
-      observe(result, video, submittedSize, frameCount = 1) {
+      observe(result, video, submittedSize, frameCount = 1, constrained = false) {
         const msPerFrame = result.processing_ms / frameCount;
-        if (awaitingFirst && !(msPerFrame >= 25)) sampleScene = null;
+        if (awaitingFirst && !constrained && !(msPerFrame >= 25)) sampleScene = null;
         awaitingFirst = false;
         size = 1920;
         quickProbe = false;
         if (result.code !== 'no_face' || result.faces?.length !== 0) {
           sampleScene = null;
           fullUntil = -Infinity;
-        } else if (rapidCheckIn && submittedSize === 1920 && msPerFrame >= 25) {
+        } else if (rapidCheckIn && submittedSize === 1920 && (msPerFrame >= 25 || constrained)) {
           sampleScene ??= sceneSampler();
         }
         const faces = result.faces || [result];
@@ -276,7 +283,7 @@ window.IdentiqScan = (() => {
           }
         }
       },
-      next(now, video, cameraFrame) {
+      next(now, video, cameraFrame, constrained = false) {
         enteredScene = stillEmpty = false;
         const canSample = Math.max(video?.videoWidth || 0, video?.videoHeight || 0) > 512;
         // The first HD search can take several camera frames on a slower CPU.
@@ -299,7 +306,10 @@ window.IdentiqScan = (() => {
             // At 512 pixels the server can search an idle frame in one YuNet pass.
             // On a busy CPU, let compact searches cover an unchanged scene
             // between full-resolution sweeps. Motion still requests HD immediately.
-            const sweepInterval = slowFullScan ? 250 : 100;
+            // A scheduled full-resolution sweep still yields its place in the
+            // upload queue to new motion when the last scan found nobody.
+            stillEmpty = constrained && change === 'still' && !awaitingFirst;
+            const sweepInterval = slowFullScan || constrained ? 250 : 100;
             if (change === 'still' && now - lastFull < sweepInterval) {
               stillEmpty = !awaitingFirst;
               return 512;

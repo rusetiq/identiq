@@ -454,7 +454,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     const now = performance.now();
     const cameraFrame = cameraFrames && cameraFrames.current(now);
     const capturedAt = cameraFrame ? cameraFrames.arrivedAt : now;
-    const maxSide = captureSize.next(capturedAt, video, cameraFrame);
+    const maxSide = captureSize.next(capturedAt, video, cameraFrame, uploadBudget.constrained);
     frameClock?.captured();
     lastCapturedAt = capturedAt;
     lastVideoTime = video.currentTime;
@@ -462,8 +462,10 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     if (Number.isFinite(mediaTime)) lastMediaTime = mediaTime;
     // Keep sampling each camera frame for motion while a confirmed empty
     // scene is stable. Periodic compact and full-frame checks still run.
-    if (frameClock && !connectionIssues.has('api') && captureSize.stillEmpty &&
-        capturedAt - lastSubmittedAt < 100) return null;
+    if (captureSize.stillEmpty && !connectionIssues.has('api')) {
+      if (frameClock && maxSide === 512 && capturedAt - lastSubmittedAt < 100) return null;
+      if (uploadBudget.constrained && pendingFrames.hasRecentIdle(capturedAt, maxSide)) return null;
+    }
     lastSubmittedAt = capturedAt;
     if (sharedExecution && captureSize.enteredScene) window.sharedRoom?.prioritizeEntry?.(now);
     // Preserve the full-size backing buffer when capture briefly goes compact.
@@ -619,7 +621,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         const scans = response.scans || [response];
         const data = scans.at(-1);
         if (attendanceSessionId) uploadBudget.observe(data.upload_ms, images);
-        captureSize.observe(data, $("video"), captures.at(-1).maxSide, scans.length);
+        captureSize.observe(data, $("video"), captures.at(-1).maxSide, scans.length, uploadBudget.constrained);
         window.IdentiqScan?.record(data, performance.now() - requestStarted);
         nextScanDelay = window.IdentiqScan?.delay(data, !!attendanceSessionId, performance.now() - captures.at(-1).capturedAt, !!frameClock) ?? nextScanDelay;
         state.matchThreshold = data.threshold;

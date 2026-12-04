@@ -447,3 +447,35 @@ test('a new walk-by skips queued empty probes and keeps earlier face evidence', 
   buffer.push({capturedAt:7,enteredScene:true});
   assert.equal(buffer.take(8).capturedAt,6);
 });
+
+test('slow transfers space empty sweeps and preserve full detail on entry', () => {
+  const pixels = new Uint8ClampedArray(96*54*4);
+  const context = {drawImage() {}, getImageData:() => ({data:pixels.slice()})};
+  const scan = scheduling({document:{createElement:() => ({getContext:() => context})}});
+  const budget = scan.uploadBudget(), settings = scan.captureSize(true);
+  const video = {videoWidth:1920,videoHeight:1080};
+  budget.observe(65,[{size:100000}]);
+  assert.equal(budget.constrained,true);
+  settings.observe({code:'no_face',faces:[],processing_ms:12},video,1920,1,budget.constrained);
+  const next = now => settings.next(now,video,null,budget.constrained);
+  assert.equal(next(0),1920);
+  assert.equal(next(110),512);
+  assert.equal(next(250),1920);
+  assert.equal(settings.stillEmpty,true);
+  pixels.fill(30,0,16);
+  assert.equal(next(267),1920);
+  assert.equal(settings.enteredScene,true);
+  assert.equal(settings.stillEmpty,false);
+  budget.observe(2,[{size:100000}]);
+  assert.equal(budget.constrained,false);
+});
+
+test('a buffered empty frame covers only recent probes of equal or lower detail', () => {
+  const buffer=scheduling().faceBuffer();
+  buffer.push({capturedAt:100,stillEmpty:true,maxSide:512});
+  assert.equal(buffer.hasRecentIdle(110,1920),false);
+  assert.equal(buffer.hasRecentIdle(110,512),true);
+  assert.equal(buffer.hasRecentIdle(350,512),false);
+  buffer.push({capturedAt:360,enteredScene:true,maxSide:1920});
+  assert.equal(buffer.hasRecentIdle(370,512),false);
+});
