@@ -96,9 +96,12 @@ window.IdentiqScan = (() => {
         warmup=prune(warmup,now);
         return targets.length>0;
       },
-      take(now, readyOnly = false) {
+      take(now, readyOnly = false, preferRecentStill = false) {
         warmup=prune(warmup,now);
-        let oldest=warmup[0] || null;
+        let oldest = warmup[0] || null;
+        if (preferRecentStill && !targets.length) {
+          oldest = warmup.find(frame => !frame.sampledStill) || warmup.at(-1) || null;
+        }
         for(const [id,items] of queues){
           const fresh=prune(items,now);queues.set(id,fresh);
           if(fresh.length && (!oldest || fresh[0].capturedAt<oldest.capturedAt))oldest=fresh[0];
@@ -295,7 +298,7 @@ window.IdentiqScan = (() => {
   }
   function captureSize(rapidCheckIn = false) {
     let sampleScene = null, fullUntil = -Infinity, enteredScene = false, stillEmpty = false;
-    let firstCaptureAt = null, awaitingFirst = rapidCheckIn;
+    let firstCaptureAt = null, awaitingFirst = rapidCheckIn, sampledStill = false;
     let size = 1920, lastFull = -Infinity, slowFullScan = false, needsDetail = false, quickProbe = false;
     return {
       observe(result, video, submittedSize, frameCount = 1, constrained = false) {
@@ -341,6 +344,7 @@ window.IdentiqScan = (() => {
       },
       next(now, video, cameraFrame, constrained = false) {
         enteredScene = stillEmpty = false;
+        sampledStill = false;
         const canSample = Math.max(video?.videoWidth || 0, video?.videoHeight || 0) > 512;
         // The first HD search can take several camera frames on a slower CPU.
         // Keep its full frame and avoid filling the entire pending queue with
@@ -357,6 +361,7 @@ window.IdentiqScan = (() => {
           }
           const change = sampleScene(cameraFrame || video, !awaitingFirst);
           if (change !== null) {
+            sampledStill = change === 'still';
             enteredScene = change === 'motion' || change === 'large-bright';
             if (enteredScene) fullUntil = now + 85;
             // At 512 pixels the server can search an idle frame in one YuNet pass.
@@ -382,6 +387,7 @@ window.IdentiqScan = (() => {
         return 1920;
       },
       watchingEntry(now) { return !!sampleScene && !awaitingFirst && now >= fullUntil; },
+      get sampledStill() { return sampledStill; },
       get stillEmpty() { return stillEmpty; },
       get enteredScene() { return enteredScene; },
       jpegQuality() {

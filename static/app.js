@@ -113,7 +113,7 @@ async function api(path, method = "GET", data, signal, refreshed = false, frameU
     if (frameUpload && data.image instanceof Blob && !data.images) {
       const { image, ...metadata } = data;
       upload = image;
-      headers['Content-Type'] = 'image/jpeg';
+      headers['Content-Type'] = image.type === 'application/vnd.identiq.vp9' ? image.type : 'image/jpeg';
       headers['X-Identiq-Frame'] = JSON.stringify(metadata);
     } else if (frameUpload && onScan && data.images?.every(image => image instanceof Blob)) {
       const { images, ...metadata } = data;
@@ -414,6 +414,108 @@ function createWalkbyLog() {
 }
 const walkbyLog = createWalkbyLog();
 
+function videoConfig(width, height) {
+  return {codec:'vp09.00.40.08', width, height, bitrateMode:'quantizer', framerate:30, latencyMode:'realtime'};
+}
+async function supportsVideo(config) {
+  if (typeof VideoEncoder !== 'function' || typeof VideoFrame !== 'function' ||
+      Math.min(config.width, config.height) < 80 || Math.max(config.width,config.height) > 1920)
+    return false;
+  try { return (await VideoEncoder.isConfigSupported(config)).supported; }
+  catch (error) { return false; }
+}
+function sharedVideoEncoder(signal) {
+  let encoder = null, pending = null, sequence = 0, width, height;
+  const frames = new Map();
+  let useJpeg = false;
+  function release(frame) {
+    clearTimeout(frames.get(frame));
+    if (frames.delete(frame)) frame.close();
+  }
+  function finish(value, error) {
+    if (!pending) return;
+    const current = pending;
+    pending = null;
+    clearTimeout(current.timer);
+    if (error) current.reject(error);
+    else current.resolve(value);
+  }
+  function reset(error) {
+    finish(undefined, error || new Error('Video encoding reset.'));
+    if (encoder && encoder.state !== 'closed') encoder.close();
+    encoder = null;
+  }
+  signal.addEventListener('abort', () => {
+    reset();
+    for (const frame of frames.keys()) release(frame);
+  }, {once:true});
+
+  function jpeg(frame) {
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1920 / Math.max(frame.displayWidth, frame.displayHeight));
+    const width = Math.round(frame.displayWidth * scale), height = Math.round(frame.displayHeight * scale);
+    return encodeCanvasFrame(canvas, frame, width, height, .78, true);
+  }
+
+  return {
+    get sequence() { return sequence; },
+    get enabled() { return !useJpeg; },
+    has(frame) { return frames.has(frame); },
+    disable() { useJpeg = true; reset(); },
+    jpeg,
+    reset,
+    capture(source, capturedAt) {
+      const frame = new VideoFrame(source, {timestamp:Math.round(capturedAt*1000)});
+      if (frames.size === 12) release(frames.keys().next().value);
+      frames.set(frame, setTimeout(() => release(frame), 1500));
+      return frame;
+    },
+    async encode(frame) {
+      if (!frames.has(frame) || signal.aborted) return;
+      clearTimeout(frames.get(frame));
+      frames.delete(frame);
+      const keyFrame = !encoder || frame.displayWidth !== width || frame.displayHeight !== height;
+      try {
+        if (useJpeg) return await jpeg(frame);
+        if (keyFrame) {
+          reset();
+          width = frame.displayWidth;
+          height = frame.displayHeight;
+          encoder = new VideoEncoder({
+            output(chunk) {
+              const bytes = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(bytes);
+              finish(new Blob([bytes], {type:'application/vnd.identiq.vp9'}));
+            },
+            error: reset
+          });
+          const config = videoConfig(width, height);
+          if (!await supportsVideo(config))
+            throw new Error('Video encoder configuration is unsupported.');
+          encoder.configure(config);
+        }
+        const output = new Promise((resolve,reject) => {
+          pending = {resolve,reject,timer:setTimeout(() => reset(new Error('Video packet timed out.')),750)};
+        });
+        try {
+          encoder.encode(frame,{keyFrame,vp9:{quantizer:80}});
+        } catch (error) {
+          reset(error);
+        }
+        sequence++;
+        return await output;
+      } catch (error) {
+        reset();
+        if (signal.aborted) throw error;
+        useJpeg = true;
+        return await jpeg(frame);
+      } finally {
+        frame.close();
+      }
+    }
+  };
+}
+
 async function scan(attendanceSessionId = null, sharedExecution = false) {
   if (attendanceSessionId && !sharedExecution && window.sharedRoom) return window.sharedRoom.toggleScan();
   if (state.scanning) { const attendanceScan = !!state.scanSessionId; stopScan(); result(attendanceScan ? "Attendance scan paused" : "Recognition paused", "Start again when you’re ready."); return; }
@@ -430,10 +532,17 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
   const attendancePayload = (image, captureAgeMs) => ({ image, capture_age_ms: captureAgeMs, person_id: null, ...sharedContext, attendance_session_id: attendanceSessionId, scanner_id: scannerId, attendance_action: state.movementMode, crossing_axis: $("crossing-axis").value, entry_direction: $("entry-direction").value });
   // Retain camera detail for smaller faces; frame() never upscales the source.
   const rapidCheckIn = !!attendanceSessionId && state.attendanceCaptureIntervalMs === 17 && state.movementMode === 'check_in';
+  const camera = $('video');
+  const videoSupported = sharedExecution && rapidCheckIn && state.sharedVideo &&
+    await supportsVideo(videoConfig(camera.videoWidth, camera.videoHeight));
+  if (scanAbort.signal.aborted || generation !== state.generation) return;
+  const videoEncoder = videoSupported ? sharedVideoEncoder(scanAbort.signal) : null;
   const jpegEncoder = rapidCheckIn ? window.IdentiqScan.adaptiveJpeg(scanAbort.signal) : null;
   const captureSize = window.IdentiqScan.captureSize(rapidCheckIn);
   // Capture while inference runs so a walking person can still be confirmed.
   // Keep a small, chronological, in-memory buffer and discard old images.
+  const latestIdle = videoEncoder !== null;
+  let verifiedEmpty = false;
   const pendingFrames = window.IdentiqScan.faceBuffer(); let lastCapturedAt = -Infinity;
   const uploadBudget = window.IdentiqScan.uploadBudget();
   const video = $('video');
@@ -454,7 +563,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     const now = performance.now();
     const cameraFrame = cameraFrames && cameraFrames.current(now);
     const capturedAt = cameraFrame ? cameraFrames.arrivedAt : now;
-    const maxSide = captureSize.next(capturedAt, video, cameraFrame, uploadBudget.constrained);
+    const maxSide = captureSize.next(capturedAt, video, cameraFrame, uploadBudget.constrained || latestIdle);
     frameClock?.captured();
     lastCapturedAt = capturedAt;
     lastVideoTime = video.currentTime;
@@ -471,6 +580,10 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     // Preserve the full-size backing buffer when capture briefly goes compact.
     const canvas = maxSide < 1920 && Math.max(video.videoWidth, video.videoHeight) > maxSide
       ? (compactCanvas ??= document.createElement('canvas')) : captureCanvas;
+    if (videoEncoder) {
+      const image = videoEncoder.capture(cameraFrame || video, capturedAt);
+      return {image, capturedAt, maxSide:1920, enteredScene:captureSize.enteredScene, stillEmpty:captureSize.stillEmpty, sampledStill:captureSize.sampledStill};
+    }
     const jpeg = frame(canvas, maxSide, captureSize.jpegQuality(), true, jpegEncoder, cameraFrame);
     const image = attendanceSessionId && jpeg instanceof Promise ? new Promise((resolve, reject) => {
       // A stalled encoder must not hold up the scan beyond the server's
@@ -539,17 +652,18 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
   try {
     while (state.scanning && generation === state.generation && state.stream) {
       let recognitionPayload = null;
+      let retryFrame = null;
       let capturedAt = null;
       let nextScanDelay = attendanceSessionId ? 40 : 100;
       try {
         const selected = $("person-select").value;
         let captured = deferredFrame && performance.now() - deferredFrame.capturedAt <= maxCaptureAgeMs ? deferredFrame : null;
         deferredFrame = null;
-        if (attendanceSessionId && !captured) captured = pendingFrames.take(performance.now());
+        if (attendanceSessionId && !captured) captured = pendingFrames.take(performance.now(), false, latestIdle && verifiedEmpty);
         if (!captured) {
           const mediaTime = await frameClock?.ready();
           if (!state.scanning || generation !== state.generation) break;
-          captured = pendingFrames.take(performance.now());
+          captured = pendingFrames.take(performance.now(), false, latestIdle && verifiedEmpty);
           // A notification can arrive after a timer capture or with the same
           // media timestamp. Wait for another frame before encoding again.
           if (!captured && frameClock && !isNewFrame(mediaTime)) {
@@ -562,7 +676,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         capturedAt = captured.capturedAt;
         const dequeueAt = performance.now();
         const captures = [captured];
-        if (attendanceSessionId) {
+        if (attendanceSessionId && !videoEncoder) {
           // Give the first full-detail frame of a walk-by the CPU before
           // submitting later frames. Those remain queued for confirmation.
           while (captures.length < 3 && !(rapidCheckIn && captures.at(-1).enteredScene)) {
@@ -575,7 +689,10 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
             captures.push(next);
           }
         }
-        const images = await Promise.all(captures.map(frame => frame.image));
+        if (videoEncoder?.enabled && videoEncoder.has(captured.image))
+          retryFrame = captured.image.clone();
+        const images = videoEncoder ? [await videoEncoder.encode(captured.image)]
+          : await Promise.all(captures.map(frame => frame.image));
         if (!state.scanning || generation !== state.generation) break;
         const requestStarted = performance.now();
         if (attendanceSessionId) {
@@ -593,7 +710,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         const image = images[0];
         const captureAge = frame => Math.max(0, requestStarted - frame.capturedAt);
         recognitionPayload = attendanceSessionId ? attendancePayload(image, captureAge(captured)) : { image, person_id: selected ? Number(selected) : null };
-        let upload = recognitionPayload;
+        let upload = videoEncoder && image.type === 'application/vnd.identiq.vp9' ? {...recognitionPayload, video_sequence:videoEncoder.sequence} : recognitionPayload;
         if (captures.length > 1) {
           const { image, capture_age_ms, ...metadata } = recognitionPayload;
           upload = { ...metadata, images, capture_ages_ms: captures.map(captureAge) };
@@ -615,13 +732,31 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         }
         if (rapidCheckIn && captures.some(frame => frame.enteredScene))
           prioritizeEntryUntil = performance.now() + 80;
-        const response = await apiFrame(group ? "/api/recognize/group" : "/api/recognize", upload, scanAbort.signal, onScan);
+        let response;
+        try {
+          response = await apiFrame(group ? "/api/recognize/group" : "/api/recognize", upload, scanAbort.signal, onScan);
+        } catch (error) {
+          if (!retryFrame || error.code !== 'video_unavailable' ||
+              generation !== state.generation || scanAbort.signal.aborted) {
+            videoEncoder?.reset();
+            throw error;
+          }
+          // The decoder rejected the packet before it reached attendance.
+          // Reuse the captured pixels while their original timestamp is fresh.
+          videoEncoder.disable();
+          const jpeg = await videoEncoder.jpeg(retryFrame);
+          const age = performance.now() - capturedAt;
+          if (!jpeg || age > maxCaptureAgeMs || generation !== state.generation) continue;
+          images[0] = jpeg;
+          response = await apiFrame('/api/recognize/group', attendancePayload(jpeg, age), scanAbort.signal);
+        }
         if (!state.scanning || generation !== state.generation) break;
         prioritizeEntryUntil = -Infinity;
         const scans = response.scans || [response];
         const data = scans.at(-1);
         if (attendanceSessionId) uploadBudget.observe(data.upload_ms, images);
-        captureSize.observe(data, $("video"), captures.at(-1).maxSide, scans.length, uploadBudget.constrained);
+        verifiedEmpty = data.code === 'no_face' && data.faces?.length === 0;
+        captureSize.observe(data, $("video"), captures.at(-1).maxSide, scans.length, uploadBudget.constrained || latestIdle);
         window.IdentiqScan?.record(data, performance.now() - requestStarted);
         nextScanDelay = window.IdentiqScan?.delay(data, !!attendanceSessionId, performance.now() - captures.at(-1).capturedAt, !!frameClock) ?? nextScanDelay;
         state.matchThreshold = data.threshold;
@@ -674,6 +809,8 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         result("Adjust your camera view", error.message, "warning");
         if (frameClock) nextScanDelay = 0;
         if (!["no_face", "multiple_faces", "blurry", "low_light", "too_small", "uncertain_detection", "quality"].includes(error.code)) { stopScan(); toast(error.message); break; }
+      } finally {
+        retryFrame?.close();
       }
       if (nextScanDelay) await sleep(nextScanDelay);
     }
@@ -942,6 +1079,7 @@ async function initializeApp() {
       api("/api/status"), refreshPeople(), refreshAttendance(), refreshOfflineQueue(),
     ]);
     state.ready = status.models_ready;
+    state.sharedVideo = status.shared_video === true;
     state.attendanceCaptureIntervalMs = status.attendance_capture_interval_ms;
     if (!state.ready) { toast("Face models are missing. Run python scripts/download_models.py."); result("Setup needed", "Download the face models, then reload this page.", "warning"); }
     else if (status.reenrollment_required) { result("Re-enrollment required", `${status.reenrollment_required} profile${status.reenrollment_required === 1 ? '' : 's'} still use the previous model. Select each profile and enroll new face samples before scanning.`, "warning"); }

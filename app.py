@@ -17,6 +17,7 @@ from werkzeug.exceptions import HTTPException
 from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from shared_camera import SharedCamera
+from shared_video import SharedVideoDecoder
 
 from biometrics import EMBEDDING_DIMENSION, FaceEngine, FaceError, MAX_FACES, SAMPLES, Store, decode_frame, frame_fingerprint, identify, identify_candidates
 from attendance_policy import MATCH_THRESHOLD, CONFIRMATIONS, MAX_BUFFER_AGE
@@ -89,6 +90,12 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
     batch_lock = threading.Lock()
     empty_frame_lock = threading.Lock()
     empty_frames = OrderedDict()
+    video_decoder = None
+    if attendance.rapid_capture and os.environ.get('IDENTIQ_SHARED_VIDEO') == '1':
+        candidate = SharedVideoDecoder()
+        if candidate.available:
+            video_decoder = candidate
+            threading.Thread(target=candidate.warmup, name='camera-decoder-warmup', daemon=True).start()
 
     def get_engine():
         nonlocal engine
@@ -296,7 +303,8 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                        embedding_dimension=EMBEDDING_DIMENSION,
                        reenrollment_required=reenrollment_required,
                        attendance_confirmations=CONFIRMATIONS,
-                       attendance_capture_interval_ms=attendance.capture_interval_ms)
+                       attendance_capture_interval_ms=attendance.capture_interval_ms,
+                       shared_video=video_decoder is not None)
 
     @app.get('/api/client-context')
     def client_context():
@@ -731,7 +739,8 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
         processing_started = time.perf_counter()
         received_at = attendance.clock()
         packed = request.mimetype == JPEG_BURST
-        data = frame_metadata() if packed else frame_payload(batch=True)
+        video = request.mimetype == 'application/vnd.identiq.vp9'
+        data = frame_metadata() if packed or video else frame_payload(batch=True)
         upload_ms = round((time.perf_counter() - processing_started) * 1000, 1)
         if data.get('person_id') is not None:
             raise FaceError('invalid_person', 'Selected-person verification requires one face. Use the single-face scanner.')
@@ -755,6 +764,9 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
             scanner_id = attendance.scanner(data.get('scanner_id'))
             with shared.lock:
                 shared.guard(data)
+        if video and (video_decoder is None or session_id is None or is_batch or
+                      data.get('attendance_action', 'check_in') != 'check_in' or not data.get('shared_key')):
+            raise FaceError('video_unavailable', 'Use JPEG for this camera scan.')
         try:
             detector = get_engine()
             prioritize_check_in = (is_batch and attendance.rapid_capture and
@@ -799,6 +811,22 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
                         extracted = [future.result() for future in futures]
                 finally:
                     wait(futures)
+            elif video:
+                data_length = request.content_length
+                if data_length is None or not 3 <= data_length <= 2_000_000:
+                    raise FaceError('invalid_image', 'Video packet size is invalid.')
+                packet = request.stream.read(data_length)
+                if len(packet) != data_length:
+                    raise FaceError('video_unavailable', 'Retry this capture as a JPEG.')
+                upload_ms = round((time.perf_counter() - processing_started) * 1000, 1)
+                with shared.lock:
+                    shared.guard(data)
+                try:
+                    frame = video_decoder.decode(packet, (session_id, scanner_id, data.get('shared_epoch')),
+                                              data.get('video_sequence'), received_at)
+                except FaceError as error:
+                    raise FaceError('video_unavailable', 'Retry this capture as a JPEG.') from error
+                extracted = [extract_group(frame, detector, True)]
             else:
                 extracted = [extract_group_image(images[0], detector, session_id is not None)]
 
