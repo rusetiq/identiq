@@ -3,9 +3,10 @@
 <head><meta name="app-build" content="{{ build_version }}">
 <script defer src="/static/network.js?v={{ build_version }}"></script>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="local-token" content="{{ token }}"><meta name="theme-color" content="#fafafa">
+  <meta name="local-token" content="{{ token }}"><meta name="theme-color" content="#1f1f22">
   <title>Identiq · Attendance</title><link rel="icon" href="data:,">
   <style>{{ style_source | safe }}</style>
+  <script defer src="{{ url_for('static', filename='console.js', v=build_version) }}"></script>
   <script defer src="{{ url_for('static', filename='live-face.js', v=build_version) }}"></script>
   <script defer src="{{ url_for('static', filename='offline-attendance.js', v=build_version) }}"></script>
   <script defer src="{{ url_for('static', filename='enrollment-filters.js', v=build_version) }}"></script>
@@ -16,87 +17,158 @@
   <script defer src="/static/cloud-admin.js?v={{ build_version }}"></script>
   <script defer src="/static/shared-camera.js?v={{ build_version }}"></script>
 <script defer src="/static/connection-check.js?v={{ build_version }}"></script></head>
-<body><p id="connection-status" class="connection-status" role="status" hidden></p>
-<main>
-  <section class="parent-management" aria-labelledby="cloud-title">
-    <h2 id="cloud-title">Cloud API</h2>
-    <p id="cloud-status" class="message" role="status">Checking cloud connection…</p>
-    <form id="cloud-key-form" class="parent-link-form">
-      <div><label for="cloud-key-name">Key name</label><input id="cloud-key-name" maxlength="80" placeholder="School integration" required></div>
-      <div><label for="cloud-key-source">School server ID</label><input id="cloud-key-source" maxlength="80" value="school-main" required></div>
-      <div><label for="cloud-key-scope">Access</label><select id="cloud-key-scope"><option value="read">Read attendance and profiles</option><option value="write">Read and request manual updates</option><option value="scanner">Connect this school server</option></select></div>
-      <button class="button button-primary">Create API key</button>
-    </form>
-    <p id="cloud-key-secret" class="message" role="status" hidden></p>
-    <div id="cloud-key-list"></div>
+<body class="staff-console"><p id="connection-status" class="connection-status" role="status" hidden></p>
+<main class="console" id="console"><h1 class="console-sr">Identiq attendance</h1>
+
+  <aside class="console-rail" aria-label="Staff workspace">
+    <div class="rail-card">
+      <button type="button" id="rail-toggle" class="rail-toggle" aria-controls="rail-links" aria-expanded="true">
+        <svg class="rail-burger" viewBox="0 0 32 22" aria-hidden="true"><path d="M2 2.2h28M2 11h28M2 19.8h28"/></svg>
+        <span id="rail-toggle-label">close sidebar</span>
+      </button>
+      <div class="rail-links-wrap"><nav id="rail-links" class="rail-links" aria-label="Workspace"><div class="rail-links-body">
+        <span class="rail-indicator" aria-hidden="true"></span>
+        <div class="mode-tabs" role="tablist" aria-label="Camera mode">
+          <button type="button" id="attendance-tab" role="tab" aria-selected="true" aria-controls="session-panel" class="rail-item tab active"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.2 6.2 9.6 3.6h4.8l1.4 2.6h3.6A2.6 2.6 0 0 1 22 8.8v9a2.6 2.6 0 0 1-2.6 2.6H4.6A2.6 2.6 0 0 1 2 17.8v-9a2.6 2.6 0 0 1 2.6-2.6z"/><circle cx="12" cy="13.2" r="3.6"/></svg><span>attendance</span></button>
+          <button type="button" id="verify-tab" role="tab" aria-selected="false" aria-controls="session-panel" class="rail-item tab"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.2 7.6V2.2h5.4M16.4 2.2h5.4v5.4M21.8 16.4v5.4h-5.4M7.6 21.8H2.2v-5.4"/><circle cx="12" cy="12" r="5.8"/><path d="M10 10.6h.01M14 10.6h.01M9.9 13.4a2.6 2.6 0 0 0 4.2 0"/></svg><span>recognize</span></button>
+          <button type="button" id="enroll-tab" role="tab" aria-selected="false" aria-controls="session-panel" class="rail-item tab"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8.2" r="4"/><path d="M3.2 20.6c.4-3.7 3.2-6.1 6.8-6.1 1.5 0 2.9.4 4 1.2M18.6 11.2v5.6M15.8 14h5.6"/></svg><span>enroll</span></button>
+        </div>
+        <button type="button" class="rail-item" data-sheet="students-sheet" aria-controls="students-sheet" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12.4" r="2.9"/><path d="M7.2 21c.3-2.7 2.3-4.5 4.8-4.5s4.5 1.8 4.8 4.5"/><circle cx="6.4" cy="6.4" r="2.5"/><path d="M2.2 13.2c.4-2 1.9-3.3 3.9-3.3 1 0 1.9.3 2.6.9"/><circle cx="17.6" cy="6.4" r="2.5"/><path d="M21.8 13.2c-.4-2-1.9-3.3-3.9-3.3-1 0-1.9.3-2.6.9"/></svg><span>students</span></button>
+        <button type="button" class="rail-item" data-sheet="admin-sheet" aria-controls="admin-sheet" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.4 2.6 5.6v5.7c0 5.2 3.7 8.7 9.4 10.3 5.7-1.6 9.4-5.1 9.4-10.3V5.6z"/><path d="m8.6 12.1 2.4 2.4 4.5-4.7"/></svg><span>admin</span></button>
+      </div></nav></div>
+    </div>
+    <section class="options-card" aria-labelledby="camera-options-heading">
+      <h2 id="camera-options-heading" class="console-sr">Camera options</h2>
+      <p class="camera-state"><span class="green-dot off" id="camera-dot"></span><span id="camera-label">CAMERA OFF</span></p>
+      <div class="option-list">
+        <button type="button" id="stop-camera" class="option-row icon-power" disabled>Turn off camera</button>
+        <button type="button" id="switch-camera" class="option-row icon-switch" disabled>Switch camera</button>
+        <button type="button" id="camera-fullscreen" class="option-row icon-expand" aria-pressed="false">Fullscreen camera</button>
+        <button type="button" id="share-camera" class="option-row icon-share" disabled>Share this camera</button>
+        <button type="button" id="stop-sharing" class="option-row icon-share" hidden>Stop sharing</button>
+        <button type="button" class="option-row icon-check" data-connection-check>Connection check</button>
+      </div>
+      <p id="shared-status" class="option-status" role="status">Connecting shared staff controls…</p>
+    </section>
+    <section class="session-card" id="session-panel" aria-labelledby="session-panel-heading">
+      <div class="session-card-head"><h2 id="session-panel-heading"><span id="session-panel-kind">session</span> controls</h2><button type="button" class="session-card-toggle" id="session-card-toggle" aria-controls="session-panel" aria-expanded="false" aria-label="Show all session controls"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 10 4.5-4.5 4.5 4.5"/></svg></button></div>
+      <div class="session-card-body" id="session-card-body">
+    <div class="reveal gap-after"><div class="reveal-inner"><p id="camera-hint" class="camera-hint" data-max-faces="{{ max_faces }}">Up to {{ max_faces }} faces together. Walk past with your face visible to the camera.</p></div></div>
+    <div id="attendance-panel">
+      <form id="session-form"><div class="reveal gap-after"><div class="reveal-inner"><label for="session-type">People</label><select id="session-type"><option value="student">Students</option><option value="staff">Staff</option><option value="">Everyone</option></select><label for="session-year">Academic year</label><select id="session-year"><option value="">All years</option></select><label for="session-name">Session name</label><input id="session-name" maxlength="80" placeholder="e.g. Morning attendance" required><label for="session-class">Roster</label><select id="session-class"><option value="">All registered classes</option></select></div></div><button id="start-session" class="button button-primary full" type="submit" disabled>Start session</button></form>
+      <div id="active-session" hidden><div class="reveal gap-after"><div class="reveal-inner"><div class="session-heading"><span class="green-dot"></span><strong id="active-session-name"></strong><span>In progress</span></div></div></div><button id="attendance-scan" class="button button-primary full" disabled>Start attendance scan</button><div class="reveal gap-before"><div class="reveal-inner"><button id="end-session" class="text-button end-session">End session</button></div></div></div>
+      <div class="reveal gap-before"><div class="reveal-inner"><div class="result" id="attendance-result" aria-live="polite"><span id="attendance-result-icon" aria-hidden="true">⌁</span><div><strong id="attendance-result-title">Ready to take attendance</strong><p id="attendance-result-detail">Enroll people, then start a session.</p></div></div>
+      <p class="message" id="attendance-note">People not seen become Absent when you end the session. You can correct missed scans.</p></div></div>
+    </div>
+    <div id="verify-panel" hidden>
+      <div class="reveal gap-after"><div class="reveal-inner"><label for="person-select">Who to recognize</label><select id="person-select"><option value="">Anyone enrolled</option></select></div></div>
+      <button class="button button-primary full" id="recognize" disabled>Start recognition</button>
+      <div class="reveal gap-before"><div class="reveal-inner"><div class="result" id="result" aria-live="polite"><span id="result-icon" aria-hidden="true">⌁</span><div><strong id="result-title">Ready when you are</strong><p id="result-detail">Enable your camera to begin.</p></div></div>
+      <details class="technical"><summary>Match details</summary><div class="score-row" id="score-row" hidden><span>Cosine similarity</span><strong id="score-value">—</strong></div><p>Three consecutive matches confirm the name. This is not a liveness check.</p></details></div></div>
+    </div>
+    <div id="enroll-panel" hidden>
+      <div class="enrollment-filters"><div><label for="enroll-grade">Grade</label><select id="enroll-grade"><option value="">Select a grade</option></select></div><div><label for="enroll-section">Section</label><select id="enroll-section"><option value="">All sections</option></select></div></div>
+      <label for="enroll-search">Find student or staff</label><input id="enroll-search" type="search" placeholder="Name, admission number or employee code" autocomplete="off"><p id="enroll-filter-summary" class="message" role="status">Select a grade and section, or search by name or admission number.</p>
+      <div class="source-switch" aria-label="Enrollment source"><button type="button" id="laptop-source" class="selected" aria-pressed="true">Laptop camera</button><button type="button" id="iphone-source" aria-pressed="false">iPhone scan</button></div>
+      <div id="laptop-enroll"><form id="enroll-form"><label for="enroll-person">School record</label><select id="enroll-person" required><option value="">Select a registered student or staff member</option></select><label for="person-name">Name</label><input id="person-name" name="name" maxlength="80" readonly placeholder="Select a school record above" required><p class="message">Add details in the school directory first, then capture their face here.</p>
+        <label class="consent"><input type="checkbox" id="consent" required><span>I have permission to save this person’s face pattern.</span></label>
+        <div class="samples" aria-label="Five enrollment samples"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
+        <button class="button button-primary full" id="capture" type="submit" disabled>Capture & enroll</button><button class="text-button cancel-capture" id="cancel-capture" type="button" hidden>Cancel capture</button></form>
+        <p class="message" id="enroll-message" aria-live="polite">Enable your camera to take five samples.</p>
+      </div>
+      <div id="iphone-enroll" hidden><p class="instructions">Capture five poses in the Identiq iPhone app. AirDrop the capture file here, then import it.</p>
+        <form id="iphone-form"><label for="iphone-file">iPhone capture file</label><input type="file" id="iphone-file" accept=".json,application/json" required><p id="iphone-file-detail" class="message">Uses the front TrueDepth camera.</p>
+          <label for="iphone-target">Save to</label><select id="iphone-target" required><option value="">Select a school record</option></select>
+          <label class="consent"><input type="checkbox" id="iphone-consent" required><span>I have permission to import and save these face patterns.</span></label>
+          <button class="button button-primary full" id="import-iphone" type="submit" disabled>Import enrollment</button></form>
+        <p class="message" id="iphone-message" aria-live="polite">You can also add phone samples to someone already enrolled.</p>
+        <details class="technical"><summary>About iPhone scans</summary><p>Requires the native Identiq capture app on a TrueDepth iPhone. Safari cannot capture this depth stream. Depth helps check capture quality; recognition still uses the face photos. Improved accuracy and anti-spoofing have not been established.</p></details>
+      </div>
+    </div>
+    <div class="reveal gap-before"><div class="reveal-inner"><div id="scan-face-results" class="scan-face-results" aria-label="Face scan results" hidden></div></div></div>
+      </div>
+    </section>
+  </aside>
+
+  <section class="camera-card" id="camera-card" aria-label="Camera feed">
+    <div class="viewfinder" id="viewfinder">
+      <img id="shared-feed" alt="Shared staff camera feed" hidden><video id="video" autoplay muted playsinline aria-label="Live device camera"></video><canvas id="overlay" aria-hidden="true"></canvas>
+      <div class="camera-empty" id="camera-empty"><p>camera off</p><button type="button" class="camera-start" id="start-camera">turn on camera</button></div>
+      <div id="camera-names" class="camera-names" aria-label="Recognized people" hidden></div>
+    </div>
+    <div class="camera-expanded-bar">
+      <select id="fullscreen-flow" aria-label="Fullscreen movement mode"><option value="check_in">Camera check-in</option><option value="check_out">Camera check-out</option><option value="automatic">Automatic direction</option></select>
+      <button type="button" id="fullscreen-scan" class="button button-primary" hidden disabled>Start attendance scan</button>
+      <button type="button" class="text-button" data-connection-check>Connection check</button>
+      <button type="button" class="text-button" id="exit-fullscreen">Exit fullscreen</button>
+    </div>
   </section>
-  <header><a href="/" class="brand">Identiq</a><nav class="header-links"><a href="/parents" class="text-button">Parent portal</a><button id="staff-account-settings" class="text-button">Staff login settings</button><button id="staff-logout" class="text-button">Staff sign out</button><span class="local"><span class="green-dot"></span> On this laptop</span></nav></header>
-  <h1>School attendance</h1><p class="subtitle">Open the school day. Record arrivals and departures, and review who has checked in.</p>
-  <div class="workspace">
-    <section class="camera-card" id="camera-card" aria-label="Camera preview">
-      <div class="camera-heading"><span><span class="green-dot off" id="camera-dot"></span> <span id="camera-label">CAMERA OFF</span></span><div class="camera-actions"><select id="fullscreen-flow" aria-label="Fullscreen movement mode"><option value="automatic">Automatic direction</option><option value="check_in">Camera check-in</option><option value="check_out">Camera check-out</option></select><button id="fullscreen-scan" class="button button-primary" hidden disabled>Start attendance scan</button><button type="button" data-connection-check class="text-button">Connection check</button><button id="camera-fullscreen" class="text-button" aria-pressed="false">Fullscreen camera</button><button type="button" id="switch-camera" class="text-button" disabled>Switch camera</button><button id="stop-camera" class="text-button" disabled>Turn off camera</button></div></div>
-      <div class="viewfinder" id="viewfinder">
-        <img id="shared-feed" alt="Shared staff camera feed" hidden><video id="video" autoplay muted playsinline aria-label="Live device camera"></video><canvas id="overlay" aria-hidden="true"></canvas>
-        <div class="camera-empty" id="camera-empty"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="3" y="6" width="14" height="12" rx="3"/><path d="m17 10 4-2v8l-4-2"/></svg><p>Your camera is off</p><button class="button button-primary" id="start-camera">Enable camera</button></div>
-        <div id="camera-names" class="camera-names" aria-label="Recognized people" hidden></div>
-        <div class="feed"><span id="feed-label">LIVE PREVIEW</span><span id="feed-resolution">— × —</span></div>
-      </div>
-      <div class="tracking-status" id="tracking-status" aria-live="polite"><span class="tracking-dot"></span><strong id="tracking-title">Camera off</strong><span id="tracking-detail">Enable camera to see live facial landmarks.</span></div>
-      <div class="tracking-metrics" id="tracking-metrics" hidden><span id="face-metric"></span><span id="clarity-metric"></span><label><input id="show-mesh" type="checkbox" checked> Facial landmarks</label></div>
-      <p id="camera-hint" class="camera-hint" data-max-faces="{{ max_faces }}">Up to {{ max_faces }} faces together. Walk past with your face visible to the camera.</p>
-      <div class="shared-camera-controls"><p id="shared-status" class="message" role="status">Connecting shared staff controls…</p><button id="share-camera" class="button secondary" disabled>Share this camera</button><button id="stop-sharing" class="text-button" hidden>Stop sharing</button></div>
-    </section>
-    <section class="controls">
-      <div class="mode-tabs" role="tablist" aria-label="Camera mode"><button id="attendance-tab" role="tab" aria-selected="true" class="tab active">Attendance</button><button id="verify-tab" role="tab" aria-selected="false" class="tab">Recognize</button><button id="enroll-tab" role="tab" aria-selected="false" class="tab">Enroll</button></div>
-      <div id="attendance-panel">
-        <form id="session-form"><label for="session-type">People</label><select id="session-type"><option value="student">Students</option><option value="staff">Staff</option><option value="">Everyone</option></select><label for="session-year">Academic year</label><select id="session-year"><option value="">All years</option></select><label for="session-name">Session name</label><input id="session-name" maxlength="80" placeholder="e.g. Morning attendance" required><label for="session-class">Roster</label><select id="session-class"><option value="">All registered classes</option></select><button id="start-session" class="button button-primary full" type="submit" disabled>Start session</button></form>
-        <div id="active-session" hidden><div class="session-heading"><span class="green-dot"></span><strong id="active-session-name"></strong><span>In progress</span></div><label for="attendance-flow">Movement mode</label><select id="attendance-flow"><option value="automatic">Automatic walking direction</option><option value="check_in">Camera check-in</option><option value="check_out">Camera check-out</option></select><div id="direction-settings" class="direction-settings"><div><label for="crossing-axis">Crossing line</label><select id="crossing-axis"><option value="x">Vertical line (left / right)</option><option value="y">Horizontal line (top / bottom)</option></select></div><div><label for="entry-direction">Check-in direction</label><select id="entry-direction"><option value="positive">Left → right</option><option value="negative">Right → left</option></select></div></div><p id="movement-instructions" class="instructions">Automatic mode records movement only after an enrolled person crosses the line. Manual controls are in the roster below.</p><button id="attendance-scan" class="button button-primary full" disabled>Start attendance scan</button><button id="end-session" class="text-button end-session">End session</button></div>
-        <div class="result" id="attendance-result" aria-live="polite"><span id="attendance-result-icon" aria-hidden="true">⌁</span><div><strong id="attendance-result-title">Ready to take attendance</strong><p id="attendance-result-detail">Enroll people, then start a session.</p></div></div>
-        <details class="technical" id="walkby-log"><summary>Walk-by log</summary>
-          <p>Latest 100 scan changes on this camera, newest first. Refreshing clears the log.</p>
-          <ol id="walkby-events" aria-label="Timestamped scan changes"></ol>
-        </details>
-        <p class="message" id="attendance-note">People not seen become Absent when you end the session. You can correct missed scans.</p>
-      </div>
-      <div id="verify-panel" hidden>
-        <label for="person-select">Who to recognize</label><select id="person-select"><option value="">Anyone enrolled</option></select>
-        <button class="button button-primary full" id="recognize" disabled>Start recognition</button>
-        <div class="result" id="result" aria-live="polite"><span id="result-icon" aria-hidden="true">⌁</span><div><strong id="result-title">Ready when you are</strong><p id="result-detail">Enable your camera to begin.</p></div></div>
-        <details class="technical"><summary>Match details</summary><div class="score-row" id="score-row" hidden><span>Cosine similarity</span><strong id="score-value">—</strong></div><p>Three consecutive matches confirm the name. This is not a liveness check.</p></details>
-      </div>
-      <div id="enroll-panel" hidden>
-        <div class="enrollment-filters"><div><label for="enroll-grade">Grade</label><select id="enroll-grade"><option value="">Select a grade</option></select></div><div><label for="enroll-section">Section</label><select id="enroll-section"><option value="">All sections</option></select></div></div>
-        <label for="enroll-search">Find student or staff</label><input id="enroll-search" type="search" placeholder="Name, admission number or employee code" autocomplete="off"><p id="enroll-filter-summary" class="message" role="status">Select a grade and section, or search by name or admission number.</p>
-        <div class="source-switch" aria-label="Enrollment source"><button id="laptop-source" class="selected" aria-pressed="true">Laptop camera</button><button id="iphone-source" aria-pressed="false">iPhone scan</button></div>
-        <div id="laptop-enroll"><form id="enroll-form"><label for="enroll-person">School record</label><select id="enroll-person" required><option value="">Select a registered student or staff member</option></select><label for="person-name">Name</label><input id="person-name" name="name" maxlength="80" readonly placeholder="Select a school record above" required><p class="message">Add details in the school directory first, then capture their face here.</p>
-          <label class="consent"><input type="checkbox" id="consent" required><span>I have permission to save this person’s face pattern.</span></label>
-          <div class="samples" aria-label="Five enrollment samples"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
-          <button class="button button-primary full" id="capture" type="submit" disabled>Capture & enroll</button><button class="text-button cancel-capture" id="cancel-capture" type="button" hidden>Cancel capture</button></form>
-          <p class="message" id="enroll-message" aria-live="polite">Enable your camera to take five samples.</p>
-        </div>
-        <div id="iphone-enroll" hidden><p class="instructions">Capture five poses in the Identiq iPhone app. AirDrop the capture file here, then import it.</p>
-          <form id="iphone-form"><label for="iphone-file">iPhone capture file</label><input type="file" id="iphone-file" accept=".json,application/json" required><p id="iphone-file-detail" class="message">Uses the front TrueDepth camera.</p>
-            <label for="iphone-target">Save to</label><select id="iphone-target" required><option value="">Select a school record</option></select>
-            <label class="consent"><input type="checkbox" id="iphone-consent" required><span>I have permission to import and save these face patterns.</span></label>
-            <button class="button button-primary full" id="import-iphone" type="submit" disabled>Import enrollment</button></form>
-          <p class="message" id="iphone-message" aria-live="polite">You can also add phone samples to someone already enrolled.</p>
-          <details class="technical"><summary>About iPhone scans</summary><p>Requires the native Identiq capture app on a TrueDepth iPhone. Safari cannot capture this depth stream. Depth helps check capture quality; recognition still uses the face photos. Improved accuracy and anti-spoofing have not been established.</p></details>
-        </div>
-      </div>
-      <div id="scan-face-results" class="scan-face-results" aria-label="Face scan results" hidden></div>
-    </section>
-  </div>
-  <section class="attendance-section" id="attendance-section"><div class="section-heading"><h2>Attendance <span id="attendance-session-state"></span></h2><div class="attendance-actions"><a id="export-attendance" class="text-button" hidden download>Export CSV</a><button id="delete-attendance" class="text-button destructive-text" disabled>Delete all attendance</button></div></div>
-    <label for="session-history" class="history-label">Session history</label><select id="session-history"><option value="">No sessions yet</option></select>
+
+  <nav class="console-dock" aria-label="Scanner controls">
+    <button type="button" class="dock-button dock-primary dock-mode" data-panel="mode-panel" aria-controls="mode-panel" aria-expanded="false"><svg class="dock-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h13.5M14 4.5 17.5 8 14 11.5M20 16H6.5M10 12.5 6.5 16l3.5 3.5"/></svg><span>mode selection</span><svg class="dock-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 10 4.5-4.5 4.5 4.5"/></svg></button>
+    <button type="button" class="dock-button dock-primary dock-attendance" data-panel="summary-panel" aria-controls="summary-panel" aria-expanded="false"><svg class="dock-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6.5h10M10 12h10M10 17.5h10"/><path d="m3.6 6.6 1.5 1.5L8 5.2M3.6 12.1l1.5 1.5L8 10.7M3.6 17.6l1.5 1.5L8 16.2"/></svg><span>attendance</span><svg class="dock-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 10 4.5-4.5 4.5 4.5"/></svg></button>
+    <button type="button" class="dock-button dock-ghost dock-debug" data-panel="debug-panel" aria-controls="debug-panel" aria-expanded="false"><span>debug controls</span><svg class="dock-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 10 4.5-4.5 4.5 4.5"/></svg></button>
+    <output id="dock-session" class="dock-session-name" aria-label="Session name">no session</output>
+  </nav>
+
+  <section class="console-panel" id="mode-panel" aria-labelledby="mode-panel-heading" hidden>
+    <h2 id="mode-panel-heading">mode selection</h2>
+    <label for="attendance-flow">Movement mode</label><select id="attendance-flow"><option value="check_in">Camera check-in</option><option value="check_out">Camera check-out</option><option value="automatic">Automatic walking direction</option></select>
+    <div id="direction-settings" class="direction-settings" hidden><div><label for="crossing-axis">Crossing line</label><select id="crossing-axis"><option value="x">Vertical line (left / right)</option><option value="y">Horizontal line (top / bottom)</option></select></div><div><label for="entry-direction">Check-in direction</label><select id="entry-direction"><option value="positive">Left → right</option><option value="negative">Right → left</option></select></div></div>
+    <p id="movement-instructions" class="instructions">Entry camera mode: a clear, high-confidence match can check you in immediately. Hold still if more frames are needed.</p>
+  </section>
+
+  <section class="console-panel summary-panel" id="summary-panel" aria-labelledby="summary-heading" hidden>
+    <h2 id="summary-heading">attendance</h2>
+    <label for="summary-session-history">Session history</label><select id="summary-session-history"><option value="">No sessions yet</option></select>
+    <div class="session-stats"><p><strong id="summary-count-present">–</strong><span>Present</span></p><p><strong id="summary-count-pending">–</strong><span>Not seen yet</span></p><p><strong id="summary-count-absent">–</strong><span>Absent</span></p></div>
+    <div class="session-stats is-minor"><p><strong id="summary-count-checked-in">–</strong><span>Checked in</span></p><p><strong id="summary-count-checked-out">–</strong><span>Checked out</span></p><p><strong id="summary-count-unknown">–</strong><span>Not recorded</span></p></div>
+    <button type="button" class="button secondary full" data-sheet="attendance-sheet" aria-controls="attendance-sheet" aria-expanded="false">open roster</button>
+  </section>
+
+  <section class="console-panel" id="debug-panel" aria-labelledby="debug-panel-heading" hidden>
+    <h2 id="debug-panel-heading">debug controls</h2>
+    <div class="tracking-status" id="tracking-status" aria-live="polite"><span class="tracking-dot"></span><strong id="tracking-title">Camera off</strong><span id="tracking-detail">Enable camera to see live facial landmarks.</span></div>
+    <div class="tracking-metrics" id="tracking-metrics" hidden><span id="face-metric"></span><span id="clarity-metric"></span><label><input id="show-mesh" type="checkbox"> Facial landmarks</label></div>
+    <p class="debug-feed"><span id="feed-label">LIVE PREVIEW</span><span id="feed-resolution">— × —</span></p>
+    <details class="technical" id="walkby-log"><summary>Walk-by log</summary>
+      <p>Latest 100 scan changes on this camera, newest first. Refreshing clears the log.</p>
+      <ol id="walkby-events" aria-label="Timestamped scan changes"></ol>
+    </details>
+    <button type="button" class="button secondary full" data-connection-check>Connection check</button>
+  </section>
+
+  <section class="console-sheet" id="attendance-sheet" aria-labelledby="attendance-heading" hidden>
+    <div class="sheet-head"><h2 id="attendance-heading">attendance <span id="attendance-session-state"></span></h2><button type="button" class="sheet-close" data-close-sheet>close</button></div>
+    <div class="sheet-toolbar"><div><label for="session-history" class="history-label">Session history</label><select id="session-history"><option value="">No sessions yet</option></select></div><div class="attendance-actions"><a id="export-attendance" class="text-button" hidden download>Export CSV</a><button id="delete-attendance" class="text-button destructive-text" disabled>Delete all attendance</button></div></div>
     <div class="attendance-counts" id="attendance-counts" hidden><span><strong id="count-present">0</strong> Present</span><span><strong id="count-pending">0</strong> Not seen yet</span><span><strong id="count-absent">0</strong> Absent</span></div>
     <div class="roster-tools" id="roster-tools" hidden><div><label for="roster-search">Find a student</label><input id="roster-search" type="search" placeholder="Name, student ID or class" autocomplete="off"></div><div><label for="roster-filter">Attendance status</label><select id="roster-filter"><option value="">All statuses</option><option value="present">Present</option><option value="pending">Not seen yet</option><option value="absent">Absent</option></select></div><span id="roster-matches" role="status"></span></div>
     <div id="campus-counts" class="attendance-counts" hidden><span><strong id="count-on-campus">0</strong> Check-ins without departure</span><span><strong id="count-checked-out">0</strong> Checked out</span><span><strong id="count-location-unknown">0</strong> Location not recorded</span></div><div class="attendance-roster" id="attendance-roster"><p class="directory-empty">Start a session to see the attendance roster.</p></div>
     <div id="movement-log" class="movement-log" hidden></div><p class="message" id="roster-note" hidden>Use the status menus to correct attendance. Staff check-in and check-out require a note. Camera records do not authorize student release.</p>
   </section>
-  <section class="people-section" id="people-section"><div class="section-heading"><h2>School directory <span id="people-count">0</span></h2><button class="text-button" id="add-person">Add school record</button></div><div id="people-list" class="people-list"></div></section>
-  <section class="parent-management"><div class="section-heading"><h2>Parent access</h2><a href="/parents" class="text-button">Open parent portal</a></div><p class="message">Link a verified parent or guardian to one enrolled student. Give them a login ID and password privately. Access is read-only.</p><form id="parent-link-form" class="parent-link-form"><div><label for="guardian-name">Parent or guardian name</label><input id="guardian-name" maxlength="80" required placeholder="Full name"></div><div><label for="guardian-student">Student</label><select id="guardian-student" required><option value="">Choose a student</option></select></div><div><label for="guardian-login-id">Parent login ID</label><input id="guardian-login-id" maxlength="64" minlength="3" autocomplete="off" required placeholder="e.g. alex.parent"></div><div><label for="guardian-password">Parent password</label><input id="guardian-password" type="password" minlength="10" maxlength="128" autocomplete="new-password" required placeholder="At least 10 characters"></div><button id="create-parent-link" class="button button-primary">Create parent account</button></form><p id="parent-admin-error" class="message error" role="alert" hidden></p><p id="parent-account-result" class="message" role="status" hidden></p><div id="parent-link-list" class="people-list"></div></section>
-  <section class="parent-management" aria-labelledby="database-transfer-heading"><div class="section-heading"><h2 id="database-transfer-heading">Database transfer</h2></div><p class="message">If another laptop has its own Identiq data, download its backup there, then upload it here to merge into this server. Devices already signed in to this shared server save directly to this laptop automatically.</p><a class="button secondary" href="/api/staff/database-backup">Download this laptop’s backup</a><form id="database-transfer-form" class="parent-link-form"><div><label for="database-backup-file">Backup from another laptop</label><input id="database-backup-file" type="file" accept=".sqlite3,.sqlite,.db,application/vnd.sqlite3,application/x-sqlite3" required></div><button id="merge-database-backup" class="button button-primary">Merge backup into this server</button></form><p id="database-transfer-message" class="message" role="status" hidden></p></section>
-  <footer>Names and face patterns stay on this laptop. Photos are not saved by the laptop app.<br><span>Prototype · Photos can match. No verified liveness detection.</span></footer>
+
+  <section class="console-sheet" id="students-sheet" aria-labelledby="students-heading" hidden>
+    <div class="sheet-head"><h2 id="students-heading">students <span id="people-count">0</span></h2><button class="text-button" id="add-person">Add school record</button><button type="button" class="sheet-close" data-close-sheet>close</button></div>
+    <div id="people-list" class="people-list"></div>
+  </section>
+
+  <section class="console-sheet" id="admin-sheet" aria-labelledby="admin-heading" hidden>
+    <div class="sheet-head"><h2 id="admin-heading">admin</h2><button type="button" class="sheet-close" data-close-sheet>close</button></div>
+    <section class="sheet-section" aria-labelledby="staff-heading"><h3 id="staff-heading">Staff account</h3><div class="sheet-actions"><a href="/parents" class="button secondary">Parent portal</a><button id="staff-account-settings" class="button secondary">Staff login settings</button><button id="staff-logout" class="button secondary">Staff sign out</button><button type="button" class="button secondary" data-connection-check>Connection check</button></div><p class="message">Names and face patterns stay on this laptop. Photos are not saved by the laptop app. Prototype · Photos can match. No verified liveness detection. Version {{ build_version }}</p></section>
+    <section class="sheet-section" aria-labelledby="parent-access-heading"><h3 id="parent-access-heading">Parent access</h3><p class="message">Link a verified parent or guardian to one enrolled student. Give them a login ID and password privately. Access is read-only.</p><form id="parent-link-form" class="parent-link-form"><div><label for="guardian-name">Parent or guardian name</label><input id="guardian-name" maxlength="80" required placeholder="Full name"></div><div><label for="guardian-student">Student</label><select id="guardian-student" required><option value="">Choose a student</option></select></div><div><label for="guardian-login-id">Parent login ID</label><input id="guardian-login-id" maxlength="64" minlength="3" autocomplete="off" required placeholder="e.g. alex.parent"></div><div><label for="guardian-password">Parent password</label><input id="guardian-password" type="password" minlength="10" maxlength="128" autocomplete="new-password" required placeholder="At least 10 characters"></div><button id="create-parent-link" class="button button-primary">Create parent account</button></form><p id="parent-admin-error" class="message error" role="alert" hidden></p><p id="parent-account-result" class="message" role="status" hidden></p><div id="parent-link-list" class="people-list"></div></section>
+    <section class="sheet-section" aria-labelledby="cloud-title"><h3 id="cloud-title">Cloud API</h3>
+      <p id="cloud-status" class="message" role="status">Checking cloud connection…</p>
+      <form id="cloud-key-form" class="parent-link-form">
+        <div><label for="cloud-key-name">Key name</label><input id="cloud-key-name" maxlength="80" placeholder="School integration" required></div>
+        <div><label for="cloud-key-source">School server ID</label><input id="cloud-key-source" maxlength="80" value="school-main" required></div>
+        <div><label for="cloud-key-scope">Access</label><select id="cloud-key-scope"><option value="read">Read attendance and profiles</option><option value="write">Read and request manual updates</option><option value="scanner">Connect this school server</option></select></div>
+        <button class="button button-primary">Create API key</button>
+      </form>
+      <p id="cloud-key-secret" class="message" role="status" hidden></p>
+      <div id="cloud-key-list"></div>
+    </section>
+    <section class="sheet-section" aria-labelledby="database-transfer-heading"><h3 id="database-transfer-heading">Database transfer</h3><p class="message">If another laptop has its own Identiq data, download its backup there, then upload it here to merge into this server. Devices already signed in to this shared server save directly to this laptop automatically.</p><a class="button secondary" href="/api/staff/database-backup">Download this laptop’s backup</a><form id="database-transfer-form" class="parent-link-form"><div><label for="database-backup-file">Backup from another laptop</label><input id="database-backup-file" type="file" accept=".sqlite3,.sqlite,.db,application/vnd.sqlite3,application/x-sqlite3" required></div><button id="merge-database-backup" class="button button-primary">Merge backup into this server</button></form><p id="database-transfer-message" class="message" role="status" hidden></p></section>
+  </section>
 {% include 'connection_check.html' %}</main>
 <div class="toast" id="toast" role="status" hidden></div>
 <dialog id="delete-dialog"><h2>Remove this person?</h2><p id="delete-description"></p><div class="dialog-actions"><button id="cancel-delete" class="button secondary">Cancel</button><button id="confirm-delete" class="button danger">Remove person</button></div></dialog>

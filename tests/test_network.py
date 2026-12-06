@@ -5,7 +5,7 @@ from test_app import FakeEngine
 
 
 def test_network_address_is_explicit_and_auth_and_origin_checks_remain(tmp_path):
-    app=create_app(tmp_path/'private'/'test.sqlite3',FakeEngine(),allowed_hosts={'10.30.31.186'})
+    app=create_app(tmp_path/'private'/'test.sqlite3',FakeEngine(),allowed_hosts={'10.30.31.186'},check_startup=False)
     client=app.test_client();base='https://10.30.31.186:8443'
     assert 'Staff sign-in' in client.get('/',base_url=base).text
     assert client.get('/parents',base_url=base).status_code==200

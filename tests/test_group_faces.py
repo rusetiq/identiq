@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import uuid
@@ -145,7 +146,8 @@ def scan_group(client,headers,image,sid,scanner):
     return client.post('/api/recognize/group',json={'image':fresh_image(image),'attendance_session_id':sid,'scanner_id':scanner},headers=headers)
 
 
-def test_full_resolution_binary_scans_still_require_three_fresh_frames(setup, image):
+@pytest.mark.parametrize('direct_jpeg', [False, True])
+def test_full_resolution_binary_scans_still_require_three_fresh_frames(setup, image, direct_jpeg):
     client,headers,detector,_=setup
     enroll(client,headers,image)
     sid=start(client,headers).json['session']['id'];moment=clock(client)
@@ -160,9 +162,14 @@ def test_full_resolution_binary_scans_still_require_three_fresh_frames(setup, im
         ok,jpeg=cv2.imencode('.jpg',picture,[cv2.IMWRITE_JPEG_QUALITY,78])
         assert ok
         payload={'attendance_session_id':sid,'scanner_id':scanner,'capture_age_ms':0}
-        result=client.post('/api/recognize/group',headers=headers,data={
-            'payload':json.dumps(payload),'image':(io.BytesIO(jpeg.tobytes()),'frame.jpg')
-        })
+        if direct_jpeg:
+            result=client.post('/api/recognize/group', data=jpeg.tobytes(),
+                               headers={**headers, 'X-Identiq-Frame':json.dumps(payload)},
+                               content_type='image/jpeg')
+        else:
+            result=client.post('/api/recognize/group',headers=headers,data={
+                'payload':json.dumps(payload),'image':(io.BytesIO(jpeg.tobytes()),'frame.jpg')
+            })
         assert result.status_code==200
         tracking=result.json['faces'][0]['attendance']
         assert tracking['confirmations']==index+1
@@ -296,7 +303,7 @@ def test_twenty_identities_require_fresh_confirmations_before_checking_in(setup,
     assert 'data-max-faces="20"' in html and 'Up to 20 faces together' in html
 
 
-def test_three_buffered_frames_run_concurrently_and_confirm_in_capture_order(setup, image):
+def test_three_buffered_frames_run_concurrently_and_confirm_in_capture_order(setup, image, monkeypatch):
     client, headers, detector, _ = setup
     enroll(client, headers, image)
     session_id = start(client, headers).json['session']['id']
@@ -305,6 +312,15 @@ def test_three_buffered_frames_run_concurrently_and_confirm_in_capture_order(set
     ages = [650, 320, 20]
     barrier = threading.Barrier(3)
     newer_ready = threading.Event()
+    attendance = client.application.extensions['attendance']
+    candidates_batch = attendance.store.candidates_batch
+    scored = []
+
+    def score(embeddings, **options):
+        scored.append(len(embeddings))
+        return candidates_batch(embeddings, **options)
+
+    monkeypatch.setattr(attendance.store, 'candidates_batch', score)
 
     def extract(frame):
         marker = int(frame[0, 0, 0])
@@ -330,8 +346,176 @@ def test_three_buffered_frames_run_concurrently_and_confirm_in_capture_order(set
     updates = [scan['faces'][0]['attendance'] for scan in scans]
     assert [update['confirmations'] for update in updates] == [1, 2, 3]
     assert [update['newly_present'] for update in updates] == [False, False, True]
-    attendance = client.application.extensions['attendance']
+    assert scored == [3]
     assert len(attendance.detail(session_id)['movements']) == 1
+
+
+@pytest.mark.parametrize('accept', ['*/*', 'application/x-ndjson'])
+def test_rapid_check_in_saves_before_later_frames_finish(setup, image, monkeypatch, accept):
+    client, headers, detector, _ = setup
+    enroll(client, headers, image)
+    session_id = start(client, headers).json['session']['id']
+    attendance = client.application.extensions['attendance']
+    attendance.rapid_capture = True
+    first_saved, release_later = threading.Event(), threading.Event()
+    original = attendance.observe_group
+
+    def track(*args, **kwargs):
+        updates = original(*args, **kwargs)
+        if any(update.get('newly_moved') for update in updates):
+            first_saved.set()
+        return updates
+
+    def extract(frame):
+        marker = int(frame[0, 0, 0])
+        if marker != 30:
+            assert release_later.wait(5)
+        result = response_faces([detector.vector])
+        result['faces'][0]['quality']['sharpness'] = 40
+        return result
+
+    monkeypatch.setattr(attendance, 'observe_group', track)
+    detector.extract_group = extract
+    body = {'payload': json.dumps({'attendance_session_id': session_id, 'scanner_id': str(uuid.uuid4()),
+                                  'capture_ages_ms': [80, 40, 0]}), 'image': []}
+    for marker in (30, 90, 150):
+        ok, encoded = cv2.imencode('.jpg', np.full((100, 100, 3), marker, np.uint8))
+        assert ok
+        body['image'].append((io.BytesIO(encoded.tobytes()), 'frame.jpg'))
+    delivered, first_scans = threading.Event(), []
+
+    def post():
+        with client.post('/api/recognize/group', data=body, headers={**headers, 'Accept': accept}) as response:
+            if accept != 'application/x-ndjson':
+                return response.json['scans']
+            assert response.mimetype == accept
+            iterator = iter(response.response)
+            first_scans.append(json.loads(next(iterator))['scan'])
+            delivered.set()
+            rest = [json.loads(line) for line in iterator]
+            assert rest[-1] == {'done': True}
+            return [*first_scans, *[record['scan'] for record in rest[:-1]]]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(post)
+        try:
+            assert first_saved.wait(3), 'Held frames delayed an otherwise eligible check-in'
+            assert len(attendance.detail(session_id)['movements']) == 1
+            if accept == 'application/x-ndjson':
+                assert delivered.wait(3), 'Saved check-in was not delivered while later frames waited'
+                assert first_scans[0]['faces'][0]['attendance']['newly_moved']
+            assert not response.done()
+        finally:
+            release_later.set()
+        outcomes = response.result(timeout=3)
+    assert [scan['faces'][0]['attendance']['newly_moved'] for scan in outcomes] == [True, False, False]
+
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_rapid_burst_validates_every_image_before_saving(setup, image, monkeypatch, packed):
+    import app
+
+    client, headers, detector, _ = setup
+    enroll(client, headers, image)
+    session_id = start(client, headers).json['session']['id']
+    attendance = client.application.extensions['attendance']
+    attendance.rapid_capture = True
+    inference_before_error = threading.Event()
+    decode_frame = app.decode_frame
+
+    def decode(value):
+        if value in ('malformed JPEG', b'malformed JPEG'):
+            assert inference_before_error.wait(3), 'An earlier frame waited for the malformed JPEG'
+        return decode_frame(value)
+
+    def extract(frame):
+        if not packed or frame[0, 0, 0] == 255:
+            inference_before_error.set()
+        result = response_faces([detector.vector])
+        result['faces'][0]['quality']['sharpness'] = 40
+        return result
+
+    monkeypatch.setattr(app, 'decode_frame', decode)
+    detector.extract_group = extract
+    metadata = {
+        'attendance_session_id': session_id, 'scanner_id': str(uuid.uuid4()),
+        'capture_ages_ms': [40, 0],
+    }
+    if packed:
+        first = base64.b64decode(image.split(',', 1)[1])
+        encoded, jpeg = cv2.imencode('.jpg', np.full((100, 100, 3), 255, dtype=np.uint8))
+        assert encoded
+        second = jpeg.tobytes()
+        invalid = b'malformed JPEG'
+        metadata['image_sizes'] = [len(first), len(second), len(invalid)]
+        metadata['capture_ages_ms'] = [80, 40, 0]
+        response = client.post('/api/recognize/group', data=first + second + invalid, content_type=app.JPEG_BURST,
+                               headers={**headers, 'X-Identiq-Frame':json.dumps(metadata), 'Accept':'application/x-ndjson'})
+    else:
+        response = client.post('/api/recognize/group', headers=headers,
+                               json={**metadata, 'images':[image, 'malformed JPEG']})
+    assert response.status_code == 422 and response.json['code'] == 'invalid_image'
+    assert not attendance.detail(session_id)['movements']
+
+
+def test_packed_burst_reuses_exact_jpeg_without_counting_it_twice(setup, image):
+    from app import JPEG_BURST
+
+    client, headers, detector, _ = setup
+    enroll(client, headers, image)
+    session_id = start(client, headers).json['session']['id']
+    attendance = client.application.extensions['attendance']
+    attendance.rapid_capture = True
+    inferred = []
+
+    def extract(frame):
+        inferred.append(int(frame[0, 0, 0]))
+        return response_faces([detector.vector])
+
+    detector.extract_attendance_group = extract
+    first, last = (cv2.imencode('.jpg', np.full((100, 100, 3), value, np.uint8))[1].tobytes()
+                   for value in (30, 90))
+    metadata = {'attendance_session_id': session_id, 'scanner_id': str(uuid.uuid4()),
+                'capture_ages_ms': [650, 320, 0], 'image_sizes': [len(first), len(first), len(last)]}
+    response = client.post('/api/recognize/group', data=first + first + last, content_type=JPEG_BURST,
+                           headers={**headers, 'X-Identiq-Frame': json.dumps(metadata)})
+
+    assert response.status_code == 200
+    assert sorted(inferred) == [30, 90]
+    updates = [scan['faces'][0]['attendance'] for scan in response.json['scans']]
+    assert [update['confirmations'] for update in updates] == [1, 1, 2]
+    assert not attendance.detail(session_id)['movements']
+
+
+def test_empty_jpeg_cache_keeps_attendance_ordering(setup, image):
+    client, headers, detector, _ = setup
+    enroll(client, headers, image)
+    session_id = start(client, headers).json['session']['id']
+    moment = clock(client)
+    capture = {'attendance_session_id': session_id, 'scanner_id': str(uuid.uuid4()), 'capture_age_ms': 0}
+    inferred = []
+
+    def extract(frame):
+        marker = int(frame[0, 0, 0])
+        inferred.append(marker)
+        return (response_faces([]) | {'code': 'no_face'}) if marker == 30 else response_faces([detector.vector])
+
+    detector.extract_attendance_group = extract
+    empty, face, updated_face = (cv2.imencode('.jpg', np.full((100, 100, 3), marker, np.uint8))[1].tobytes()
+                                 for marker in (30, 90, 100))
+
+    def scan(jpeg):
+        moment[0] += .25
+        return client.post('/api/recognize/group', data=jpeg, content_type='image/jpeg',
+                           headers={**headers, 'X-Identiq-Frame': json.dumps(capture)}).json
+
+    assert scan(empty)['code'] == 'no_face'
+    assert scan(face)['faces'][0]['attendance']['confirmations'] == 1
+    assert scan(updated_face)['faces'][0]['attendance']['confirmations'] == 2
+    assert scan(empty)['code'] == 'no_face'
+    assert scan(face)['faces'][0]['attendance']['confirmations'] == 1
+    assert inferred == [30, 90, 100, 90]
+    assert not client.application.extensions['attendance'].detail(session_id)['movements']
 
 
 @pytest.mark.parametrize('ages', [[0, 320, 650], [650, 650, 0], [1600, 320, 0], [650, 0]])

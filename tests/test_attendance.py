@@ -1,7 +1,9 @@
 import json
 import csv
 import io
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -50,6 +52,107 @@ def test_camera_marks_present_once_and_unseen_absent_only_at_end(setup,image):
     assert client.post(f'/api/attendance/sessions/{sid}/finish',json={},headers=headers).json['session']==final
     assert recognize(client,headers,image,sid,scanner).json['code']=='session_closed'
     assert Attendance(Store(database)).detail(sid)['counts']==final['counts']
+
+
+def test_roster_refresh_keeps_a_snapshot_while_a_check_in_saves(setup, image, monkeypatch):
+    client, headers, _, _ = setup
+    enroll(client, headers, image)
+    session = start(client, headers).json['session']
+    attendance = client.application.extensions['attendance']
+    read_started = threading.Event()
+    resume_read = threading.Event()
+    sessions = attendance.sessions
+
+    def pause_after_history(**options):
+        history = sessions(**options)
+        read_started.set()
+        assert resume_read.wait(5)
+        return history
+
+    monkeypatch.setattr(attendance, 'sessions', pause_after_history)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        overview = pool.submit(client.get, '/api/attendance/overview')
+        try:
+            assert read_started.wait(5)
+            movement = pool.submit(attendance.manual_movement, session['id'],
+                                   session['roster'][0]['id'], 'check_in', 'Front desk')
+            assert movement.result(timeout=2)['newly_moved']
+        finally:
+            resume_read.set()
+        response = overview.result(timeout=5)
+
+    assert response.status_code == 200
+    assert response.json['sessions'][0]['present'] == response.json['session']['counts']['present'] == 0
+    assert response.json['session']['movements'] == []
+    assert attendance.detail(session['id'])['counts']['present'] == 1
+
+
+def test_enrollment_index_can_rebuild_while_check_in_saves(setup, image, monkeypatch):
+    client, headers, _, _ = setup
+    enroll(client, headers, image)
+    session = start(client, headers).json['session']
+    attendance = client.application.extensions['attendance']
+    rebuilding, resume = threading.Event(), threading.Event()
+    matching_rows = attendance.store._matching_rows
+
+    def pause_during_rebuild(*args, **kwargs):
+        for row in matching_rows(*args, **kwargs):
+            rebuilding.set()
+            assert resume.wait(5)
+            yield row
+
+    monkeypatch.setattr(attendance.store, '_matching_rows', pause_during_rebuild)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        index = pool.submit(attendance.store.identity_snapshot)
+        try:
+            assert rebuilding.wait(5)
+            movement = pool.submit(attendance.manual_movement, session['id'],
+                                   session['roster'][0]['id'], 'check_in', 'Front desk')
+            assert movement.result(timeout=2)['newly_moved']
+        finally:
+            resume.set()
+        _, people, _ = index.result(timeout=5)
+    assert len(people) == 1
+    assert attendance.detail(session['id'])['counts']['present'] == 1
+
+
+def test_overview_can_send_only_changed_roster_rows(setup, image):
+    client, headers, engine, _ = setup
+    enroll(client, headers, image, name='Alex')
+    engine.vector = vector(1)
+    enroll(client, headers, image, name='Taylor')
+    session = start(client, headers).json['session']
+    sid = session['id']
+    attendance = client.application.extensions['attendance']
+    url = f'/api/attendance/overview?history=compact&session_id={sid}'
+
+    before = client.get(url + '&roster_base=').json['session']
+    assert len(before['roster']) == 2
+    record = before['roster'][0]
+    attendance.manual_movement(sid, record['id'], 'check_in', 'Front desk')
+    delta = client.get(url + '&roster_base=' + before['roster_revision']).json['session']
+    legacy = client.get(url).json['session']
+    assert 'roster' not in delta and 'roster_revision' not in legacy
+    assert delta['roster_changes'] == [legacy['roster'][0]]
+    assert delta['counts'] == legacy['counts']
+    assert delta['movement_counts'] == legacy['movement_counts']
+    assert delta['movements'] == legacy['movements']
+
+    movement_url = url + '&movement_after=' + str(legacy['movements'][0]['id']) + '&roster_base='
+    idle = client.get(movement_url + delta['roster_revision']).json['session']
+    assert idle['movement_changes'] == [] and 'movements' not in idle
+    attendance.manual_movement(sid, record['id'], 'check_out', 'Front desk')
+    live = client.get(movement_url + delta['roster_revision']).json['session']
+    assert live['movement_changes'] == client.get(url).json['session']['movements'][:1]
+    oversized = client.get(url + '&movement_after=9999999999999999999&roster_base=' + live['roster_revision'])
+    assert len(oversized.json['session']['movements']) == 2
+
+    with attendance.store.connect() as db:
+        db.execute("UPDATE attendance_records SET name='Zoe' WHERE id=?", (record['id'],))
+    rebuilt = client.get(movement_url + live['roster_revision']).json['session']
+    assert [row['name'] for row in rebuilt['roster']] == ['Taylor', 'Zoe']
+    assert 'roster_changes' not in rebuilt
+    assert [event['name'] for event in rebuilt['movements']] == ['Zoe', 'Zoe']
 
 
 @pytest.mark.parametrize('interruption',['unknown','no_face','different_person','gap'])
@@ -157,7 +260,7 @@ def test_closed_records_load_after_app_restart(setup,image):
     client,headers,engine,database=setup;enroll(client,headers,image)
     sid=start(client,headers).json['session']['id']
     client.post(f'/api/attendance/sessions/{sid}/finish',json={},headers=headers)
-    restarted=create_app(database,FakeEngine()).test_client()
+    restarted=create_app(database,FakeEngine(),check_startup=False).test_client()
     credentials=json.loads((database.parent/'staff-login.json').read_text())
     restarted.post('/api/staff/login',json=credentials,headers={'X-Portal-Request':'1'})
     result=restarted.get(f'/api/attendance/sessions/{sid}').json['session']

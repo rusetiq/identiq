@@ -16,6 +16,33 @@ def room_fixture(setup,image):
     return client,headers,sid,room,moment,source,viewer,jpeg
 
 
+def test_saved_movement_wakes_waiting_preview_without_another_jpeg(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from shared_camera import SharedCamera
+
+    room = SharedCamera(None)
+    entered = Event()
+    notifications = []
+    original_wait = room.frame_changed.wait
+
+    def wait(timeout):
+        entered.set()
+        notifications.append(original_wait(2))
+
+    monkeypatch.setattr(room.frame_changed, 'wait', wait)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        waiting = executor.submit(room.wait_for_preview_update, 0, 0)
+        assert entered.wait(2)
+        room.camera_movement_saved()
+        waiting.result(timeout=2)
+
+    # A viewer that starts waiting just after the commit also sees it immediately.
+    room.wait_for_preview_update(0, 0)
+    assert notifications == [True]
+    assert room.frame_sequence == 0
+
+
 def test_one_source_latest_frames_controls_and_keys_are_scoped(setup,image):
     _,_,sid,room,clock,source,viewer,jpeg=room_fixture(setup,image)
     with pytest.raises(FaceError):room.command(viewer,{'type':'start'})
@@ -105,3 +132,24 @@ def test_reclaim_does_not_rearm_a_finished_session(setup, image, expired):
     room.publish(viewer, jpeg)
     assert room.ready and room.resumed
     assert not room.running and not room.armed
+
+
+def test_preview_subscription_and_live_frame_pacing(setup,image):
+    _,_,_,room,clock,source,viewer,jpeg=room_fixture(setup,image)
+    idle=room.connect(preview=False)
+    room.command(source,{'type':'claim'})
+    assert room.snapshot(source)['viewers']==1
+    room.command(viewer,{'type':'subscribe_preview','enabled':False})
+    assert room.snapshot(source)['viewers']==0
+    room.command(idle,{'type':'subscribe_preview','enabled':True})
+    assert room.snapshot(source)['viewers']==1
+    room.publish(source,jpeg)
+    first=room.latest()[0]
+    clock[0]+=.01
+    room.publish(source,jpeg)
+    assert room.latest()[0]==first
+    clock[0]+=.04
+    room.publish(source,jpeg)
+    assert room.latest()[0]==first+1
+    room.disconnect(idle)
+    assert room.snapshot(source)['viewers']==0

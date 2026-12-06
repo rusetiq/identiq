@@ -375,6 +375,27 @@ def test_rapid_capture_needs_three_distinct_frames_and_thirty_ms(setup, image):
         assert update['newly_moved'] is saved
 
 
+def test_rapid_clear_check_in_can_follow_a_provisional_frame_immediately(setup, image):
+    client, _, engine, sid, moment, scanner = prepare(setup, image)
+    store = client.application.extensions['attendance'].store
+    attendance = Attendance(store, clock=lambda: moment[0], rapid_capture=True)
+    face = {**response_faces([engine.vector])['faces'][0], 'status': 'matched',
+            'person': store.people()[0], 'similarity': .9, 'candidate_count': 1}
+    face['quality'].update(detection_score=.95, sharpness=40)
+
+    def observe(frame, age):
+        return attendance.observe(sid, scanner, face, frame_id=frame * 64, capture_age_ms=age)
+
+    assert observe('a', 20)['status'] == 'confirming'
+    assert observe('b', 17)['confirmations'] == 1
+    face['similarity'] = .95
+    assert observe('a', 14)['status'] == 'confirming'
+    result = observe('c', 10)
+    assert result['newly_moved'] and result['required_confirmations'] == 1
+    assert not observe('c', 5)['newly_moved']
+    assert len(attendance.detail(sid)['movements']) == 1
+
+
 @pytest.mark.parametrize('action,margin,score,sharpness,saved', [
     ('check_in', .32, .96, 40, True), ('check_in', .19, .96, 40, False),
     ('check_in', .32, .85, 40, False), ('check_in', .32, .96, 18, False),

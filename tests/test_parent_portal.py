@@ -112,7 +112,7 @@ def test_revoke_and_delete_invalidate_existing_parent_sessions(setup,image):
 def test_logout_expiry_and_restart(setup,image):
     staff,headers,engine,database=setup;person=enroll(staff,headers,image).json['person'];created=link(staff,headers,person['id']).json['parent']
     parent=parent_client(staff,created['login_id']);cookie=parent.get_cookie('identiq_parent',path='/api/parent')
-    restarted=create_app(database,engine).test_client();restarted.set_cookie('identiq_parent',cookie.value,path='/api/parent')
+    restarted=create_app(database,engine,check_startup=False).test_client();restarted.set_cookie('identiq_parent',cookie.value,path='/api/parent')
     assert restarted.get('/api/parent/attendance').status_code==200
     parent.post('/api/parent/logout',json={},headers=PORTAL_HEADERS)
     assert parent.get('/api/parent/attendance').status_code==401

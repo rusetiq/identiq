@@ -1,14 +1,15 @@
 """Session attendance: immutable roster snapshots and server-confirmed sightings."""
 import csv
 import io
+import threading
 import time
 import uuid
 import sqlite3
 import math
 from datetime import datetime, timezone
-from contextlib import closing
+from contextlib import closing, nullcontext
 
-from biometrics import FaceError
+from biometrics import FaceError, ROSTER_CHANGE_WINDOW
 from iphone import valid_name
 from attendance_policy import (MATCH_THRESHOLD, MATCH_MARGIN, CONFIRMATIONS,
     MIN_INTERVAL, MIN_DURATION, MAX_GAP, MAX_FRAME_AGE, MAX_BUFFER_AGE, LAST_SEEN_INTERVAL, quality_issue)
@@ -29,9 +30,11 @@ class Attendance:
         self.sightings = {}
         self.crossings = {}
         self.frames = {}
+        self._overview_lock = threading.Lock()
+        self._roster_epoch = uuid.uuid4().hex
 
-    def sessions(self, *, include_counts=True):
-        with self.store.connect() as db:
+    def sessions(self, *, include_counts=True, db=None):
+        with (self.store.connect() if db is None else nullcontext(db)) as db:
             if not include_counts:
                 return [dict(row) for row in db.execute(
                     "SELECT id,name,status,started_at FROM attendance_sessions ORDER BY id DESC")]
@@ -45,6 +48,20 @@ class Attendance:
         for session in sessions:
             session['total'] = session['present'] + session['absent'] + session['pending']
         return sessions
+
+    def overview(self, selected_id=None, *, include_counts=True, roster_base=None, movement_after=None):
+        # Read one overview at a time to limit contention between roster views.
+        # WAL lets the camera save attendance while this snapshot stays open.
+        with self._overview_lock, self.store.connect() as db:
+            db.execute('BEGIN')
+            sessions = self.sessions(include_counts=include_counts, db=db)
+            session_id = selected_id
+            if session_id is None and sessions:
+                session_id = next((session['id'] for session in sessions if session['status'] == 'active'),
+                                  sessions[0]['id'])
+            detail = (self.detail(session_id, db=db, roster_base=roster_base, movement_after=movement_after)
+                      if session_id is not None else None)
+            return sessions, detail
 
     def active_session_id(self):
         """Fetch active session ID using indexed single-row lookup instead of full history JOIN."""
@@ -63,6 +80,7 @@ class Attendance:
                 if 'attendance_movements' in tables: db.execute('DELETE FROM attendance_movements')
                 if 'attendance_records' in tables: db.execute('DELETE FROM attendance_records')
                 if 'attendance_sessions' in tables: db.execute('DELETE FROM attendance_sessions')
+                if 'roster_changes' in tables: db.execute('DELETE FROM roster_changes')
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             db.execute('VACUUM')
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -77,31 +95,72 @@ class Attendance:
             self.sightings.clear();self.crossings.clear();self.frames.clear()
         return {'sessions_deleted':counts['attendance_sessions'],'records_deleted':counts['attendance_records'],'backups_cleared':backups}
 
-    def detail(self, session_id):
-        with self.store.connect() as db:
+    def _roster_patch_ids(self, db, session_id, base, current):
+        prefix = f'{self._roster_epoch}:{session_id}:'
+        if not base.startswith(prefix):
+            return None
+        value = base[len(prefix):]
+        if not value.isascii() or not value.isdecimal() or len(value) > 19:
+            return None
+        revision = int(value)
+        if not 0 <= current - revision <= ROSTER_CHANGE_WINDOW:
+            return None
+        changes = db.execute('SELECT session_id,record_id FROM roster_changes WHERE id>? ORDER BY id',
+                             (revision,)).fetchall()
+        if len(changes) != current - revision:
+            return None
+        changed = {row['record_id'] for row in changes if row['session_id'] == session_id}
+        return None if None in changed else changed
+
+    def detail(self, session_id, *, db=None, roster_base=None, movement_after=None):
+        with (self.store.connect() if db is None else nullcontext(db)) as db:
             session = db.execute("SELECT * FROM attendance_sessions WHERE id=?", (session_id,)).fetchone()
             if session is None:
                 raise FaceError("session_missing", "That attendance session was not found.")
-            roster = [dict(row) for row in db.execute(
-                "SELECT * FROM attendance_records WHERE session_id=? ORDER BY name COLLATE NOCASE, id", (session_id,))]
-            events=[dict(row) for row in db.execute("""SELECT m.*,r.name FROM attendance_movements m JOIN attendance_records r ON r.id=m.record_id
-                WHERE r.session_id=? ORDER BY m.id DESC LIMIT 200""",(session_id,))]
+            changed = None
+            if roster_base is not None:
+                revision = db.execute('SELECT coalesce(max(id),0) FROM roster_changes').fetchone()[0]
+                changed = self._roster_patch_ids(db, session_id, roster_base, revision)
+            roster = []
+            if changed is None or changed:
+                sql, params = 'SELECT * FROM attendance_records WHERE session_id=?', (session_id,)
+                if changed is not None:
+                    sql += ' AND id IN (' + ','.join('?' for _ in changed) + ')'
+                    params += tuple(changed)
+                rows = db.execute(sql + ' ORDER BY name COLLATE NOCASE, id', params)
+                columns = tuple(column[0] for column in rows.description)
+                roster = [dict(zip(columns, row)) for row in rows]
+            # Movement rows are append-only until the roster is rebuilt. Search newest IDs first for patches.
+            patch_movements = changed is not None and movement_after is not None
+            if patch_movements:
+                events = db.execute("""SELECT m.*,r.name FROM attendance_movements m
+                    CROSS JOIN attendance_records r ON r.id=m.record_id
+                    WHERE m.id>? AND r.session_id=? ORDER BY m.id DESC LIMIT 200""", (movement_after, session_id))
+            else:
+                events = db.execute("""SELECT m.*,r.name FROM attendance_movements m
+                    JOIN attendance_records r ON r.id=m.record_id
+                    WHERE r.session_id=? ORDER BY m.id DESC LIMIT 200""", (session_id,))
+            events = [dict(row) for row in events]
+            totals = None if changed is None else db.execute("""SELECT status,campus_state,count(*) AS n
+                FROM attendance_records WHERE session_id=? GROUP BY status,campus_state""", (session_id,)).fetchall()
         result = dict(session)
-        result['movements']=events
-        # Aggregate movement_counts and counts in a single pass over roster
-        # instead of iterating over roster 7 separate times.
+        result['movement_changes' if patch_movements else 'movements'] = events
+        # A patch uses database totals because it contains only changed rows.
         m_counts = {'on_campus': 0, 'checked_out': 0, 'not_arrived': 0, 'unknown': 0}
         counts = {'present': 0, 'absent': 0, 'pending': 0}
-        for row in roster:
+        aggregates = ((row, 1) for row in roster) if totals is None else ((row, row['n']) for row in totals)
+        for row, count in aggregates:
             state = row['campus_state']
             if state in m_counts:
-                m_counts[state] += 1
+                m_counts[state] += count
             status = row['status']
             if status in counts:
-                counts[status] += 1
-        counts["total"] = len(roster)
+                counts[status] += count
+        counts["total"] = len(roster) if totals is None else sum(row['n'] for row in totals)
         result['movement_counts'] = m_counts
-        result["roster"] = roster
+        result['roster' if changed is None else 'roster_changes'] = roster
+        if roster_base is not None:
+            result['roster_revision'] = f'{self._roster_epoch}:{session_id}:{revision}'
         result["counts"] = counts
         return result
 
@@ -345,6 +404,11 @@ class Attendance:
             self.sightings.pop(key, None)
             self.crossings.pop(crossing_key, None)
             return self.outcome('insufficient_evidence', message='Move closer and hold still. A clearer, stronger match is required.')
+        single_check_in = (self.rapid_capture and action == 'check_in'
+                           and recognition['similarity'] >= .92
+                           and (recognition['candidate_count'] == 1 or recognition['match_margin'] >= .25)
+                           and recognition['quality']['detection_score'] >= .90
+                           and recognition['quality']['sharpness'] >= 24)
         previous = self.sightings.get(key)
         options = (action, axis, direction)
         if previous and (now-previous['time'] > MAX_GAP or previous['options'] != options
@@ -356,9 +420,11 @@ class Attendance:
                         'box':recognition['box'], 'min_similarity':recognition['similarity'], 'movement':None}
         else:
             evidence = previous
-        # Retries and bursts are not independent observations. Do not update their
-        # timestamps or crossing state, even after an identity was confirmed.
-        if frame_id in evidence['frames'] or previous and now-previous['time'] < self.min_interval:
+        # A new one-frame check-in can follow a provisional match immediately.
+        # Repeated pixels still cannot update timestamps or crossing state.
+        can_save_now = single_check_in and row['campus_state'] != 'on_campus'
+        too_soon = previous and now - previous['time'] < self.min_interval
+        if frame_id in evidence['frames'] or (too_soon and not can_save_now):
             if evidence.get('confirmed'):
                 status = ('tracking' if action == 'automatic' else
                           'present' if action == 'check_in' and row['campus_state'] == 'on_campus' else
@@ -377,11 +443,6 @@ class Attendance:
         if len(self.sightings) >= 256 and key not in self.sightings:
             self.sightings.pop(next(iter(self.sightings)))
         self.sightings[key] = evidence
-        single_check_in = (self.rapid_capture and action == 'check_in'
-                           and recognition['similarity'] >= .92
-                           and (recognition['candidate_count'] == 1 or recognition['match_margin'] >= .25)
-                           and recognition['quality']['detection_score'] >= .90
-                           and recognition['quality']['sharpness'] >= 24)
         if not single_check_in and (evidence['count'] < CONFIRMATIONS or now-evidence['started'] < self.min_duration):
             return self.outcome('confirming', evidence['count'], attendance_status=row['status'], message='Confirming the same identity across fresh, clear camera frames.',
                                 retry_after_ms=self.confirmation_delay(evidence,now))

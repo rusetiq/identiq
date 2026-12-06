@@ -65,6 +65,122 @@ def test_cpu_override_avoids_accelerated_session(tmp_path, monkeypatch):
     assert biometrics._recognizer_for_device(tmp_path/'unused',tmp_path/'cache')==(cpu,False)
 
 
+@pytest.mark.parametrize('available, threads', [(None, 1), (1, 1), (4, 3), (5, 3), (6, 3), (10, 5), (20, 5)])
+def test_cpu_inference_respects_process_cpu_count(monkeypatch, available, threads):
+    monkeypatch.setattr(biometrics.os, 'process_cpu_count', lambda: available, raising=False)
+    monkeypatch.setattr(biometrics.ort, 'InferenceSession', lambda path, sess_options, providers: sess_options)
+    options = biometrics._cpu_recognizer('unused')
+    assert options.intra_op_num_threads == threads
+    assert options.get_session_config_entry('session.intra_op.allow_spinning') == '0'
+
+
+def test_cpu_warmup_uses_synthetic_inputs_without_caching_a_face():
+    engine = biometrics.FaceEngine.__new__(biometrics.FaceEngine)
+    engine._accelerated = False
+    engine._embedding_slots = threading.BoundedSemaphore(1)
+    engine._embedding_cache = {}
+    embeddings, detections = [], []
+    engine._run_recognizer = lambda blob: embeddings.append((blob.shape, np.any(blob)))
+    engine._detect_at_size = lambda image, size: detections.append((image.shape, size, np.any(image)))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        engine._embedding_pool = pool
+        engine.warmup()
+    assert embeddings == [((1, 3, 112, 112), False)]
+    assert detections == [((1080, 1920, 3), size, False) for size in (640, 960, 1920)]
+    assert not engine._embedding_cache
+
+
+def test_wide_detection_skips_only_verified_flat_images():
+    engine = biometrics.FaceEngine.__new__(biometrics.FaceEngine)
+    detections = []
+    engine._detect_at_size = lambda image, size: detections.append(size) or np.empty((0, 15))
+    frame = np.empty((1080, 1920, 3), dtype=np.uint8)
+    frame[:] = (119, 119, 119)
+    assert not engine._detect(frame, max_side=960, far=True).size
+    frame[:] = (2, 6, 7)
+    assert not engine._detect(frame, max_side=960, far=True).size
+    assert not detections
+
+    # Texture can fall between the coarse sample points in a dark scene.
+    frame[30:110, 45:125] = (5, 7, 9)
+    assert not engine._detect(frame, max_side=960, far=True).size
+    assert detections[:2] == [960, 1920]
+
+
+def test_accelerated_warmup_prepares_compact_yunet_sizes(monkeypatch):
+    from yunet_acceleration import CoreMLYuNet
+
+    detector = CoreMLYuNet.__new__(CoreMLYuNet)
+    prepared = []
+    monkeypatch.setattr(detector, '_prepare', prepared.extend)
+    engine = biometrics.FaceEngine.__new__(biometrics.FaceEngine)
+    engine._accelerated = True
+    engine._accelerated_detector = detector
+    engine.warmup()
+    assert prepared == [(512, 288), (640, 384), (864, 480), (1280, 736)]
+
+
+@pytest.mark.parametrize('available, max_width, threads', [(4, 640, 2), (6, 960, 3), (10, 960, 5)])
+def test_cpu_yunet_only_prepares_sizes_with_enough_cpu(monkeypatch, available, max_width, threads):
+    from yunet_acceleration import CpuYuNet
+
+    detector = CpuYuNet(Path('model.onnx'), available)
+    prepared = []
+    monkeypatch.setattr(detector, '_prepare', prepared.extend)
+    detector.warm_compact()
+    expected = [(512, 288), (640, 384), (512, 384), (640, 480)]
+    if max_width > 640:
+        expected += [(864, 480), (1280, 736), (960, 544), (1920, 1088)]
+    assert prepared == expected
+    def session(_model, sess_options, providers):
+        assert providers == ['CPUExecutionProvider']
+        return sess_options
+    monkeypatch.setattr(biometrics.ort, 'InferenceSession', session)
+    assert detector._session(b'', max_width, 384).intra_op_num_threads == threads
+
+
+@pytest.mark.parametrize('ort_ms, different_output, uses_ort', [(2, False, True), (4, False, False), (2, True, False)])
+def test_cpu_detector_requires_faster_matching_results(monkeypatch, ort_ms, different_output, uses_ort):
+    import yunet_acceleration
+
+    detector = yunet_acceleration.CpuYuNet(Path('model.onnx'), 4)
+    class Native:
+        def detect(self, _frame):
+            return None, None
+    monkeypatch.setattr(biometrics.cv2, 'FaceDetectorYN', SimpleNamespace(create=lambda *_: Native()))
+    boxes = np.zeros((int(different_output), 15), np.float32)
+    monkeypatch.setattr(detector, '_detect_with', lambda *_: boxes)
+    durations = np.array([4, ort_ms, ort_ms, 4] * 2)
+    starts = np.concatenate(([0], np.cumsum(durations[:-1])))
+    clock = iter(np.column_stack((starts, starts + durations)).ravel())
+    monkeypatch.setattr(yunet_acceleration, 'perf_counter', lambda: int(next(clock)))
+
+    assert detector._use_session(object(), 640, 384) is uses_ort
+
+
+@pytest.mark.parametrize('padded, actual', [
+    ((512, 384), (512, 384)), ((640, 480), (640, 480)),
+    ((864, 480), (853, 480)), ((1280, 736), (1280, 720)),
+])
+def test_laptop_detector_calibration_uses_the_camera_aspect_ratio(monkeypatch, padded, actual):
+    from yunet_acceleration import CpuYuNet
+
+    detector = CpuYuNet(Path('model.onnx'), 6)
+    def detect(frame):
+        assert frame.shape[:2] == actual[::-1]
+        return None, None
+    def create(_path, _config, size, *_limits):
+        assert size == actual
+        return SimpleNamespace(detect=detect)
+    def infer(_session, frame, width, height):
+        assert frame.shape[:2] == actual[::-1]
+        assert (width, height) == padded
+        return np.empty((0, 15), np.float32)
+    monkeypatch.setattr(biometrics.cv2, 'FaceDetectorYN', SimpleNamespace(create=create))
+    monkeypatch.setattr(detector, '_detect_with', infer)
+    detector._use_session(object(), *padded)
+
+
 def test_invalid_accelerated_output_is_retried_on_cpu(monkeypatch):
     cpu=Session(np.arange(1, 513))
     monkeypatch.setattr(biometrics, '_cpu_recognizer', lambda path:cpu)
@@ -151,3 +267,35 @@ def test_invalid_inference_is_never_cached():
     with pytest.raises(biometrics.FaceError):
         engine._arcface_embedding(np.full((112,112,3),100,dtype=np.uint8),face)
     assert not engine._embedding_cache
+
+
+def test_accelerated_yunet_decodes_boxes_landmarks_and_suppresses_duplicates():
+    from yunet_acceleration import decode_outputs
+
+    grids = [64, 16, 4]
+    outputs = [np.zeros((1, cells, size), np.float32)
+               for size in (1, 1, 4, 10) for cells in grids]
+    for cell, score in [(17, .81), (18, .76)]:
+        outputs[0][0, cell] = score
+        outputs[3][0, cell] = 1
+        outputs[6][0, cell] = (17-cell, 0, np.log(3), np.log(2))
+        outputs[9][0, cell] = np.tile((17-cell + .25, .5), 5)
+    faces = decode_outputs(outputs, width=64)
+    assert faces.shape == (1, 15)
+    np.testing.assert_allclose(faces[0, :4], [-4, 8, 24, 16], atol=1e-5)
+    np.testing.assert_allclose(faces[0, 4:14], [10, 20] * 5)
+    assert faces[0, 14] == pytest.approx(.90)
+
+
+def test_failing_yunet_session_disables_only_its_resolution():
+    from yunet_acceleration import CoreMLYuNet
+
+    class FailingDetector:
+        def run(self, outputs, inputs):
+            raise RuntimeError('Detector failed')
+
+    detector = CoreMLYuNet.__new__(CoreMLYuNet)
+    other_size = object()
+    detector.sessions = {(960, 544): FailingDetector(), (1920, 1088): other_size}
+    assert detector.detect(np.zeros((540, 960, 3), np.uint8)) is None
+    assert detector.sessions == {(1920, 1088): other_size}

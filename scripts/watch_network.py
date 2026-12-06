@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 from run_network import configured_address
+from startup_check import STARTUP_BLOCKED
 
 
 def supervise(command,pinned_address=None):
@@ -25,7 +26,7 @@ def supervise(command,pinned_address=None):
             if pinned_address is not None:environment={**os.environ,'_IDENTIQ_BIND_ADDRESS':pinned_address}
             child=subprocess.Popen(command,env=environment)
             code=child.wait()
-            if stopping or code==0:return code
+            if stopping or code in (0,STARTUP_BLOCKED):return code
             # A startup failure is usually an invalid address, occupied port or bad config.
             failures=failures+1 if time.monotonic()-started<10 else 0
             if failures>=3:

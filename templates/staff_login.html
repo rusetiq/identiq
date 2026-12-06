@@ -1,4 +1,30 @@
 <!doctype html>
 <html lang="en"><head><meta name="app-build" content="{{ build_version }}">
 <script defer src="/static/network.js?v={{ build_version }}"></script><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Identiq · Staff sign-in</title><link rel="icon" href="data:,"><style>{{ style_source | safe }}</style><script defer src="/static/staff-login.js?v={{ build_version }}"></script><script defer src="/static/connection-check.js?v={{ build_version }}"></script></head>
-<body><main><header><a href="/" class="brand">Identiq</a><a href="/parents" class="text-button">Parent portal</a></header><section class="portal-login"><p class="eyebrow">STAFF AREA</p><h1>Staff sign-in</h1><p class="subtitle">Manage enrollment, attendance and parent access.</p>{% if request.args.get("expired") == "1" %}<p class="message error" role="alert">Your staff session expired. Sign in again to continue.</p>{% endif %}<form id="staff-login-form"><label for="staff-login-id">Login ID</label><input id="staff-login-id" autocomplete="username" maxlength="64" required><label for="staff-password">Password</label><input id="staff-password" type="password" autocomplete="current-password" maxlength="128" required><button id="staff-sign-in" class="button button-primary full">Sign in</button><p id="staff-login-error" class="message error" role="alert" hidden></p></form><p class="message">First-time staff login details are in <strong>data/staff-login.json</strong> in the project folder. After signing in, use Staff login settings to choose your own ID and password. Parents use the account provided by staff.</p></section><footer>Runs on this laptop. Parent access does not open the staff dashboard.</footer>{% include 'connection_check.html' %}</main></body></html>
+<body class="staff-console staff-login"><main class="login-console">
+<section class="login-rail" aria-labelledby="login-heading">
+  <div class="login-card">
+    <h1 id="login-heading">staff sign-in</h1>
+    <p class="login-intro">Manage enrollment, attendance and parent access.</p>
+    {% if request.args.get("expired") == "1" %}<p class="login-alert" role="alert">Your staff session expired. Sign in again to continue.</p>{% endif %}
+    <form id="staff-login-form" class="login-form">
+      <label for="staff-login-id">Login ID</label><input id="staff-login-id" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required autofocus>
+      <label for="staff-password">Password</label><input id="staff-password" type="password" autocomplete="current-password" maxlength="128" required>
+      <button id="staff-sign-in" class="login-submit">Sign in</button>
+      <p id="staff-login-error" class="login-alert" role="alert" hidden></p>
+    </form>
+  </div>
+  <div class="login-help">
+    <h2>first sign-in</h2>
+    <p>Your starting login ID and password are in <strong>data/staff-login.json</strong> in the project folder. After signing in, choose your own in Staff login settings.</p>
+  </div>
+</section>
+<section class="login-stage" aria-label="Identiq">
+  <p class="login-wordmark">identiq</p>
+  <p class="login-note">Runs on this laptop. Parents sign in through the parent portal with the account staff give them.</p>
+</section>
+<nav class="console-dock login-dock" aria-label="Other pages">
+  <a href="/parents" class="dock-button dock-primary"><svg class="dock-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12.4" r="2.9"/><path d="M7.2 21c.3-2.7 2.3-4.5 4.8-4.5s4.5 1.8 4.8 4.5"/><circle cx="6.4" cy="6.4" r="2.5"/><path d="M2.2 13.2c.4-2 1.9-3.3 3.9-3.3 1 0 1.9.3 2.6.9"/><circle cx="17.6" cy="6.4" r="2.5"/><path d="M21.8 13.2c-.4-2-1.9-3.3-3.9-3.3-1 0-1.9.3-2.6.9"/></svg>parent portal</a>
+  {% include 'connection_check.html' %}
+</nav>
+</main></body></html>
