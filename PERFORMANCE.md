@@ -1,3 +1,126 @@
+## 9 December 2026: recognition model benchmark and opt-in fast inference
+
+### Result
+
+ArcFace R50 (`buffalo_l`, the installed model) stays. None of the faster
+public models tested was as accurate, especially on similar-looking faces, and
+changing the model would also invalidate every stored embedding and require
+everyone to re-enroll. Two speedups keep the model:
+
+- **Default, unchanged results.** On Apple silicon, Core ML previously ran
+  ArcFace as two partitions with two CPU round trips per face, because it
+  rejects the graph's final `Flatten` and one-dimensional `BatchNormalization`.
+  At startup the app now rewrites them as an equivalent `Reshape` and folds the
+  inference-time normalization into the last `Gemm`, in memory only. Embeddings
+  differ from the CPU by about 0.000001 at most, and no app decision changed on
+  any test below. This saves about 3–4% per face; detection, which this does not
+  change, is about half of a frame's work.
+- **Opt-in fast mode: `IDENTIQ_INFERENCE_BACKEND=fast`.** On Apple silicon this
+  runs the same model in half precision: **2.8× faster per face** (5.35 ms to
+  1.93 ms) and about **25–35% less time per attendance frame**. Its accuracy is
+  equal on every benchmark below and it accepted no extra impostor or
+  lookalike, but scores move by up to ±0.0064. At exactly the 0.65 cutoff,
+  that makes about 0.1–0.2% of single genuine frames need another frame
+  (details below). Startup compares it with the CPU; if the cosine similarity is
+  below 0.998 it uses the default full-precision path instead. Other computers
+  ignore this setting and keep CPU inference. Face detection always runs at full
+  precision.
+
+### Method
+
+All measurements were taken on 9 December 2026 on the development Mac (Apple M5,
+10 cores, onnxruntime 1.31, Core ML execution provider).
+
+- **Data.** LFW: 13,233 photos of 5,749 people (`lfw.tgz`, MD5
+  `a17d05bd522c52d84eca14327a23d494`). Tests used the official 6,000 LFW pairs
+  and the 6,000 Similar-Looking LFW (SLLFW) pairs from
+  `http://whdeng.cn/SLLFW/pair_SLLFW.txt` (SHA-256 `a1f4ffda…cd1408`). SLLFW's
+  3,000 impostor pairs were chosen by people as look-alikes.
+- **Detection and alignment.** Every photo was detected and aligned by the app's
+  own YuNet and ArcFace alignment code, and all 13,233 faces were found. Every
+  model received the same aligned crops, so detection cannot favour one model.
+- **Large-scale checks.** Every same-person LFW pair (242,257) was compared
+  against every different-person pair (87,307,271) to measure true accepts at
+  fixed false-accept rates. An open-set 1:N test mirrors attendance: 4,909
+  enrolled people, 3,435 probes of enrolled people and 4,889 probes of people
+  who were never enrolled.
+- **App rule.** Decisions use the app's own rule: similarity at least 0.65 and
+  a lead of at least 0.12 over the next person.
+- **End-to-end check.** For the app paths, every LFW photo was also placed in a
+  1280×720 frame, JPEG-encoded and passed through `decode_frame`, Core ML YuNet
+  (compact and detail passes), alignment and ArcFace.
+
+Recognition accuracy (%) and time per face (single face, warm, median of 200
+runs; CPU uses the app's 5-thread setting):
+
+| Model | Core ML | CPU | LFW | SLLFW look-alikes | TAR @ FAR 1e-4 | TAR @ FAR 1e-5 | 1:N rank-1 | 1:N open set, 1% false alarms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **ArcFace R50 (installed)** | 5.35 ms | 14.9 ms | **99.85** | **99.72** | 99.943 | **99.903** | 99.27 | 99.10 |
+| ArcFace R50, fast mode (fp16) | **1.93 ms** | – | **99.85** | **99.72** | 99.943 | **99.904** | 99.27 | 99.10 |
+| ArcFace R100 (`antelopev2` glintr100) | 9.72 ms | 26.8 ms | 99.83 | **99.72** | **99.956** | 99.895 | **99.33** | **99.21** |
+| EdgeFace-Base | 4.49 ms | 6.0 ms | **99.85** | 99.63 | 99.925 | 99.856 | 99.04 | 98.69 |
+| EdgeFace-S (γ=0.5) | 3.80 ms | 3.8 ms | 99.70 | 99.00 | 99.857 | 99.618 | 98.81 | 96.83 |
+| MobileFaceNet (`buffalo_s` w600k_mbf) | 1.21 ms | 2.5 ms | 99.60 | 99.08 | 99.796 | 99.276 | 98.87 | 96.65 |
+| EdgeFace-XS (γ=0.6) | 2.30 ms | 2.9 ms | 99.50 | 98.87 | 99.645 | 99.013 | 98.20 | 93.62 |
+| SFace (previous app model) | 8.73 ms | 4.4 ms | 99.32 | 98.13 | 99.339 | 97.716 | 97.44 | 92.14 |
+
+LFW and SLLFW are 10-fold verification accuracy. TAR is the share of genuine
+pairs accepted when the threshold allows that fraction of the 87 million
+different-person pairs. EdgeFace checkpoints are the authors' published
+weights, exported to ONNX for this test (outputs within 0.0000033 of PyTorch);
+they are not installed by the app.
+
+At the threshold that lets through 1 in 100,000 random impostors, R50 accepted
+1 of 3,000 look-alike pairs. R100 and EdgeFace-Base accepted 3 each, and
+EdgeFace-S accepted 5. R100 is within noise of R50 but 1.8× slower. Under the
+app rule, R50 accepted **none** of the 3,000 look-alike pairs; the highest
+look-alike score was 0.34. In the full LFW search, the different-person pairs
+above 0.65 were almost all LFW label errors: duplicate photos under two names,
+one person spelled two ways, and one known mislabelled photo. The exceptions
+were two pairs of sisters, at 0.72 and 0.74. Close relatives and identical
+twins can exceed the cutoff. If both are enrolled, the 0.12 lead requirement
+reports the match as ambiguous instead of picking one; an unenrolled sibling of
+an enrolled person can still match.
+
+### Fast mode compared with the default
+
+End-to-end in the same 1280×720 JPEG frames with all 13,233 LFW faces:
+
+| | Default (full precision) | Fast mode (half precision) |
+| --- | --- | --- |
+| Median frame, decode to embedding | 8.65 ms | 5.71 ms |
+| Saved check-in through Flask (`benchmark_checkin.py`, 20 runs) | 11.1 ms (was 11.6 ms) | 8.3 ms |
+| LFW / SLLFW 10-fold | 99.85 / 99.62 | 99.85 / 99.65 |
+| TAR @ FAR 1e-5 | 99.912 | 99.912 |
+| Look-alike pairs accepted by the app rule | 0 of 3,000 | 0 of 3,000 |
+| 1:N wrong-person / never-enrolled accepts by the app rule | 1 / 6 | 1 / 6 |
+| Genuine pairs at or above 0.65 | 69.06% | 68.93% |
+
+Every fast-mode face pattern had cosine similarity of at least 0.99959 with the
+full-precision one. Existing enrollments were made at full precision, so the
+mixed case was measured too: fast-mode probes against full-precision
+enrollments, across all 175 million ordered LFW pairs. The largest score change
+was 0.0064. 1,650 pairs crossed 0.65, all within that distance of the cutoff,
+in both directions. With the app rule, the same impostors were accepted, and
+correct 1:N accepts fell from 2,007 to 2,002 of 3,435 probes (those faces need
+another frame). Because the score change is not zero, fast mode is opt-in.
+
+### Tried and rejected
+
+- **Batching several faces into one Core ML call.** This took 3.6 ms per face
+  for 8 faces, but every change in batch size recompiled the model: 100–400 ms
+  at full precision and about 900 ms at half precision, even for a size used
+  before. Separate fixed-size models would each keep another weight copy in
+  memory and only help at three or more faces.
+- **Half-precision YuNet.** This saved only 0.5–0.7 ms per pass and moved boxes
+  and landmarks by up to 5 pixels, which would change face alignment.
+- **Running the compact and detail detection passes concurrently.** This saved
+  about 1 ms (5.9 to 5.0 ms) when both passes were needed. It wasted GPU time
+  that concurrent burst frames could use when they were not.
+- **Other Core ML options** (`CPUAndGPU`, `FastPrediction`, low-precision GPU
+  accumulation) did not change full-precision speed. `CPUAndNeuralEngine` was
+  2.4× slower, because the Neural Engine does not run full precision.
+
 ## 29 October 2026: per-person queues and repeated-input inference
 
 Each provisional identity now has a four-frame queue. The queues share scene

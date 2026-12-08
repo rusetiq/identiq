@@ -152,11 +152,103 @@ def _cpu_recognizer(model_path):
                                 providers=['CPUExecutionProvider'])
 
 
+def _single_partition_arcface(model_path, model_hash):
+    """Return ArcFace serialized as one Core ML partition, or None to keep it as shipped.
+
+    The shipped graph ends in Flatten, Gemm and a one-dimensional
+    BatchNormalization. Core ML rejects Flatten and that BatchNormalization, so
+    every face crossed between Core ML and the CPU twice. Reshape computes the
+    same Flatten, and inference-time BatchNormalization is an affine map:
+        s * (W x + b - mean) + beta = (s W) x + s (b - mean) + beta,
+        s = gamma / sqrt(var + epsilon)
+    Any other graph layout is left unchanged.
+    """
+    try:
+        import onnx
+        from onnx import helper, numpy_helper
+        model = onnx.load_model(str(model_path))
+        graph = model.graph
+        if len(graph.node) < 3 or len(graph.output) != 1:
+            return None
+        flatten, gemm, norm = graph.node[-3:]
+        attributes = [{item.name: helper.get_attribute_value(item) for item in node.attribute}
+                      for node in (flatten, gemm, norm)]
+        initializers = {tensor.name: tensor for tensor in graph.initializer}
+        consumers = [name for node in graph.node for name in node.input]
+        if ((flatten.op_type, gemm.op_type, norm.op_type) != ('Flatten', 'Gemm', 'BatchNormalization')
+                or any(node.domain not in ('', 'ai.onnx') for node in (flatten, gemm, norm))
+                or attributes[0].get('axis', 1) != 1
+                or set(attributes[1]) - {'alpha', 'beta', 'transA', 'transB'}
+                or attributes[1].get('alpha', 1.0) != 1.0 or attributes[1].get('beta', 1.0) != 1.0
+                or attributes[1].get('transA', 0) != 0 or attributes[1].get('transB', 0) != 1
+                or set(attributes[2]) - {'epsilon', 'momentum'}
+                or len(gemm.input) != 3 or len(norm.input) != 5 or len(norm.output) != 1
+                or gemm.input[0] != flatten.output[0] or norm.input[0] != gemm.output[0]
+                or graph.output[0].name != norm.output[0]
+                or consumers.count(flatten.output[0]) != 1 or consumers.count(gemm.output[0]) != 1
+                or any(name not in initializers or consumers.count(name) != 1
+                       or name in {item.name for item in graph.input}
+                       for name in (*gemm.input[1:], *norm.input[1:]))):
+            return None
+        weight, bias = (numpy_helper.to_array(initializers[name]).astype(np.float64) for name in gemm.input[1:])
+        gamma, beta, mean, variance = (numpy_helper.to_array(initializers[name]).astype(np.float64)
+                                       for name in norm.input[1:])
+        outputs = weight.shape[0] if weight.ndim == 2 else -1
+        if (outputs < 1 or any(value.shape != (outputs,) for value in (bias, gamma, beta, mean, variance))
+                or not all(np.isfinite(value).all() for value in (weight, bias, gamma, beta, mean, variance))):
+            return None
+        epsilon = np.float64(np.float32(attributes[2].get('epsilon', 1e-5)))
+        scale = gamma / np.sqrt(variance + epsilon)
+        if not np.isfinite(scale).all():
+            return None
+        shape_name, weight_name, bias_name = (f'identiq_single_partition_{name}' for name in ('shape', 'weight', 'bias'))
+        if {shape_name, weight_name, bias_name} & set(initializers):
+            return None
+        for name in (*gemm.input[1:], *norm.input[1:]):
+            graph.initializer.remove(initializers[name])
+        graph.initializer.extend([
+            numpy_helper.from_array(np.asarray([-1, weight.shape[1]], dtype=np.int64), shape_name),
+            numpy_helper.from_array((weight * scale[:, None]).astype(np.float32), weight_name),
+            numpy_helper.from_array((scale * (bias - mean) + beta).astype(np.float32), bias_name),
+        ])
+        reshape = helper.make_node('Reshape', [flatten.input[0], shape_name], [flatten.output[0]],
+                                   name='identiq_single_partition_reshape')
+        fused = helper.make_node('Gemm', [flatten.output[0], weight_name, bias_name], [norm.output[0]],
+                                 name='identiq_single_partition_gemm', transB=1)
+        del graph.node[-3:]
+        graph.node.extend([reshape, fused])
+        # The runtime keys in-memory Core ML caches by tensor names alone, so
+        # bind compiled models to the exact source bytes and this transform.
+        for entry in list(model.metadata_props):
+            if entry.key == 'COREML_CACHE_KEY':
+                model.metadata_props.remove(entry)
+        model.metadata_props.add(key='COREML_CACHE_KEY', value=f'{model_hash[:48]}fused1')
+        onnx.checker.check_model(model)
+        return model.SerializeToString()
+    except Exception:
+        logger.warning('Could not prepare single-partition ArcFace; using the shipped graph', exc_info=True)
+        return None
+
+
+# Opt-in half-precision Core ML must still give the same face pattern. Real
+# faces measured 0.9995 or more against the CPU; the synthetic probe 0.999.
+FAST_MIN_COSINE = 0.998
+
+
 def _recognizer_for_device(model_path, cache_root):
-    """Use the same ArcFace model on Apple silicon, with a verified CPU fallback."""
+    """Use the same ArcFace model on Apple silicon, with a verified CPU fallback.
+
+    IDENTIQ_INFERENCE_BACKEND=cpu uses the CPU. IDENTIQ_INFERENCE_BACKEND=fast
+    opts into half-precision Core ML inference, about 2.8 times faster per face;
+    see PERFORMANCE.md for its measured accuracy. If its startup check fails,
+    the full-precision Core ML path is tried next, then the CPU.
+    """
     cpu = _cpu_recognizer(model_path)
+    backend = os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').strip().lower()
+    if backend not in ('', 'cpu', 'fast'):
+        logger.warning('Unknown IDENTIQ_INFERENCE_BACKEND %r; using the default inference backend', backend)
     use_coreml = (platform.system() == 'Darwin' and platform.machine() == 'arm64'
-                  and os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').lower() != 'cpu'
+                  and backend != 'cpu'
                   and 'CoreMLExecutionProvider' in ort.get_available_providers())
     if not use_coreml:
         return cpu, False
@@ -165,28 +257,44 @@ def _recognizer_for_device(model_path, cache_root):
         # enrolled identities. Partition it by model bytes and runtime version.
         with model_path.open('rb') as model:
             model_hash = hashlib.file_digest(model, 'sha256').hexdigest()
-        cache_dir = cache_root / f'{model_hash}-{ort.__version__}'
-        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.inter_op_num_threads = 1
-        # This model's batch dimension is named 'None'; each request is one face.
-        options.add_free_dimension_override_by_name('None', 1)
-        accelerated = ort.InferenceSession(str(model_path), sess_options=options, providers=[
-            ('CoreMLExecutionProvider', {'ModelFormat':'MLProgram', 'MLComputeUnits':'ALL',
-                                         'ModelCacheDirectory':str(cache_dir)}),
-            'CPUExecutionProvider',
-        ])
+        single_partition = _single_partition_arcface(model_path, model_hash)
         probe = np.linspace(-1, 1, 3*112*112, dtype=np.float32).reshape(1, 3, 112, 112)
         cpu_output = normalize(cpu.run(None, {cpu.get_inputs()[0].name:probe})[0])
-        accelerated_output = normalize(accelerated.run(None, {accelerated.get_inputs()[0].name:probe})[0])
-        if not np.allclose(cpu_output, accelerated_output, rtol=0, atol=1e-5):
-            raise ValueError('accelerated model failed the CPU consistency check')
-        logger.info('Using Core ML for ArcFace inference')
-        return accelerated, True
     except Exception as error:
         logger.warning('Core ML unavailable; using CPU inference: %s', error)
         return cpu, False
+    # NeuralNetwork models compute in half precision; ML programs here keep
+    # full precision and match the CPU.
+    modes = [('fast', 'NeuralNetwork'), ('exact', 'MLProgram')] if backend == 'fast' else [('exact', 'MLProgram')]
+    for mode, model_format in modes:
+        try:
+            cache_dir = cache_root / (f'{model_hash}-{ort.__version__}'
+                                      + ('-single-partition-1' if single_partition is not None else '')
+                                      + ('-fast-1' if mode == 'fast' else ''))
+            cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            # This model's batch dimension is named 'None'; each request is one face.
+            options.add_free_dimension_override_by_name('None', 1)
+            accelerated = ort.InferenceSession(
+                single_partition if single_partition is not None else str(model_path), sess_options=options, providers=[
+                ('CoreMLExecutionProvider', {'ModelFormat':model_format, 'MLComputeUnits':'ALL',
+                                             'ModelCacheDirectory':str(cache_dir)}),
+                'CPUExecutionProvider',
+            ])
+            accelerated_output = normalize(accelerated.run(None, {accelerated.get_inputs()[0].name:probe})[0])
+            if mode == 'exact' and not np.allclose(cpu_output, accelerated_output, rtol=0, atol=1e-5):
+                raise ValueError('accelerated model failed the CPU consistency check')
+            if mode == 'fast' and not float(cpu_output @ accelerated_output) >= FAST_MIN_COSINE:
+                raise ValueError('half-precision model failed the CPU consistency check')
+            logger.info('Using %s Core ML for ArcFace inference',
+                        'half-precision' if mode == 'fast' else 'full-precision')
+            return accelerated, True
+        except Exception as error:
+            logger.warning('%s Core ML unavailable: %s', 'Half-precision' if mode == 'fast' else 'Full-precision', error)
+    logger.warning('Core ML unavailable; using CPU inference')
+    return cpu, False
 
 
 class NativeYuNet:
