@@ -110,20 +110,22 @@ def test_accelerated_backend_uses_single_partition_graph_in_its_own_cache(tmp_pa
     assert observed[0][1].endswith('-single-partition-1')
 
 
-def fast_mode_sessions(monkeypatch, tmp_path, fast_vector, exact_vector):
+def fast_mode_sessions(monkeypatch, tmp_path, fast_vector, exact_vector, half=b'half precision'):
     configure_mac(monkeypatch)
     monkeypatch.setenv('IDENTIQ_INFERENCE_BACKEND', 'fast')
     model = tmp_path / 'model.onnx'; model.write_bytes(b'synthetic model')
     cpu = Session(np.arange(1, 513))
     monkeypatch.setattr(biometrics, '_cpu_recognizer', lambda path: cpu)
+    monkeypatch.setattr(biometrics, '_single_partition_arcface', lambda path, digest: b'single partition')
+    monkeypatch.setattr(biometrics, '_half_precision_arcface', lambda graph, digest: half)
     created = []
     def create(source, sess_options, providers):
         options = providers[0][1]
-        vector = fast_vector if options['ModelFormat'] == 'NeuralNetwork' else exact_vector
+        vector = fast_vector if source == b'half precision' else exact_vector
         if vector is None:
             raise RuntimeError('Cannot initialize backend')
-        created.append((options, Session(vector)))
-        return created[-1][1]
+        created.append((source, options, Session(vector)))
+        return created[-1][2]
     monkeypatch.setattr(biometrics.ort, 'InferenceSession', create)
     selected, enabled = biometrics._recognizer_for_device(model, tmp_path / 'cache')
     return cpu, created, selected, enabled
@@ -133,23 +135,54 @@ def test_fast_backend_uses_half_precision_after_its_consistency_check(tmp_path, 
     # A half-precision result differs slightly, but must describe the same face.
     close = np.arange(1, 513) * (1 + .01 * np.sin(np.arange(512)))
     _, created, selected, enabled = fast_mode_sessions(monkeypatch, tmp_path, close, np.arange(1, 513))
-    assert enabled and len(created) == 1 and selected is created[0][1]
-    options = created[0][0]
-    assert options['ModelFormat'] == 'NeuralNetwork'
-    assert options['ModelCacheDirectory'].endswith('-fast-1')
+    assert enabled and len(created) == 1 and selected is created[0][2]
+    source, options, _ = created[0]
+    assert source == b'half precision'
+    assert options['ModelFormat'] == 'MLProgram' and options['MLComputeUnits'] == 'CPUAndNeuralEngine'
+    assert options['ModelCacheDirectory'].endswith('-fast-2')
 
 
 @pytest.mark.parametrize('fast_vector', [None, np.arange(512, 0, -1)])
 def test_fast_backend_falls_back_to_full_precision(tmp_path, monkeypatch, fast_vector):
     _, created, selected, enabled = fast_mode_sessions(monkeypatch, tmp_path, fast_vector, np.arange(1, 513))
-    assert enabled and selected is created[-1][1]
-    assert created[-1][0]['ModelFormat'] == 'MLProgram'
-    assert not created[-1][0]['ModelCacheDirectory'].endswith('-fast-1')
+    assert enabled and selected is created[-1][2]
+    source, options, _ = created[-1]
+    assert source == b'single partition' and options['MLComputeUnits'] == 'ALL'
+    assert not options['ModelCacheDirectory'].endswith('-fast-2')
+
+
+def test_fast_backend_uses_full_precision_when_half_precision_is_unavailable(tmp_path, monkeypatch):
+    _, created, selected, enabled = fast_mode_sessions(monkeypatch, tmp_path, np.arange(1, 513),
+                                                       np.arange(1, 513), half=None)
+    assert enabled and [source for source, _, _ in created] == [b'single partition']
 
 
 def test_fast_backend_uses_cpu_when_no_core_ml_model_passes(tmp_path, monkeypatch):
     cpu, created, selected, enabled = fast_mode_sessions(monkeypatch, tmp_path, None, np.arange(512, 0, -1))
     assert selected is cpu and not enabled
+
+
+def test_half_precision_arcface_keeps_float_input_and_output(tmp_path):
+    onnx = pytest.importorskip('onnx')
+    import onnxruntime as ort
+    from onnx import TensorProto
+    model = tmp_path / 'model.onnx'
+    arcface_tail_model(model)
+    half = biometrics._half_precision_arcface(biometrics._single_partition_arcface(model, 'b' * 64), 'b' * 64)
+    graph = onnx.load_model_from_string(half)
+    nodes = graph.graph.node
+    assert (nodes[0].op_type, nodes[-1].op_type) == ('Cast', 'Cast')
+    assert [tensor.data_type for tensor in graph.graph.initializer if tensor.data_type != TensorProto.INT64] == \
+        [TensorProto.FLOAT16] * (len(graph.graph.initializer) - 1)
+    key = {entry.key: entry.value for entry in graph.metadata_props}['COREML_CACHE_KEY']
+    assert key.isalnum() and len(key) <= 64 and key.endswith('fp16v1')
+    feed = {'input': np.random.default_rng(4).normal(size=(3, 2, 2, 2)).astype(np.float32)}
+    full = ort.InferenceSession(str(model), providers=['CPUExecutionProvider']).run(None, feed)[0]
+    reduced = ort.InferenceSession(half, providers=['CPUExecutionProvider']).run(None, feed)[0]
+    assert reduced.dtype == np.float32 and reduced.shape == full.shape
+    cosine = np.sum(full * reduced, axis=1) / np.linalg.norm(full, axis=1) / np.linalg.norm(reduced, axis=1)
+    assert cosine.min() > .999
+    assert biometrics._half_precision_arcface(b'not a model', 'b' * 64) is None
 
 
 def test_default_backend_never_uses_half_precision(tmp_path, monkeypatch):

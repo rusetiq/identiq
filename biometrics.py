@@ -230,8 +230,45 @@ def _single_partition_arcface(model_path, model_hash):
         return None
 
 
+def _half_precision_arcface(serialized, model_hash):
+    """Return a half-precision copy for the Neural Engine, with float32 input and output."""
+    try:
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+        model = onnx.load_model_from_string(serialized)
+        graph = model.graph
+        if len(graph.input) != 1 or len(graph.output) != 1:
+            return None
+        for index, tensor in enumerate(graph.initializer):
+            if tensor.data_type == TensorProto.FLOAT:
+                value = numpy_helper.to_array(tensor)
+                if not np.isfinite(value).all() or np.abs(value).max(initial=0) >= 65504:
+                    return None
+                graph.initializer[index].CopyFrom(numpy_helper.from_array(value.astype(np.float16), tensor.name))
+        source, result = graph.input[0].name, graph.output[0].name
+        half_source, half_result = f'{source}_identiq_fp16', f'{result}_identiq_fp16'
+        for node in graph.node:
+            node.input[:] = [half_source if name == source else name for name in node.input]
+            node.output[:] = [half_result if name == result else name for name in node.output]
+        graph.node.insert(0, helper.make_node('Cast', [source], [half_source], to=TensorProto.FLOAT16,
+                                              name='identiq_fp16_input'))
+        graph.node.append(helper.make_node('Cast', [half_result], [result], to=TensorProto.FLOAT,
+                                           name='identiq_fp16_output'))
+        # Intermediate types are now half precision; let the runtime infer them.
+        del graph.value_info[:]
+        for entry in list(model.metadata_props):
+            if entry.key == 'COREML_CACHE_KEY':
+                model.metadata_props.remove(entry)
+        model.metadata_props.add(key='COREML_CACHE_KEY', value=f'{model_hash[:48]}fp16v1')
+        onnx.checker.check_model(model)
+        return model.SerializeToString()
+    except Exception:
+        logger.warning('Could not prepare half-precision ArcFace', exc_info=True)
+        return None
+
+
 # Opt-in half-precision Core ML must still give the same face pattern. Real
-# faces measured 0.9995 or more against the CPU; the synthetic probe 0.999.
+# faces measured 0.9995 or more against the CPU; the synthetic probe about 0.999.
 FAST_MIN_COSINE = 0.998
 
 
@@ -239,9 +276,9 @@ def _recognizer_for_device(model_path, cache_root):
     """Use the same ArcFace model on Apple silicon, with a verified CPU fallback.
 
     IDENTIQ_INFERENCE_BACKEND=cpu uses the CPU. IDENTIQ_INFERENCE_BACKEND=fast
-    opts into half-precision Core ML inference, about 2.8 times faster per face;
-    see PERFORMANCE.md for its measured accuracy. If its startup check fails,
-    the full-precision Core ML path is tried next, then the CPU.
+    opts into half-precision inference on the Neural Engine, about three times
+    faster per face; see PERFORMANCE.md for its measured accuracy. If it cannot
+    be prepared or fails its startup check, full-precision Core ML is used.
     """
     cpu = _cpu_recognizer(model_path)
     backend = os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').strip().lower()
@@ -263,23 +300,29 @@ def _recognizer_for_device(model_path, cache_root):
     except Exception as error:
         logger.warning('Core ML unavailable; using CPU inference: %s', error)
         return cpu, False
-    # NeuralNetwork models compute in half precision; ML programs here keep
-    # full precision and match the CPU.
-    modes = [('fast', 'NeuralNetwork'), ('exact', 'MLProgram')] if backend == 'fast' else [('exact', 'MLProgram')]
-    for mode, model_format in modes:
+    # Full precision matches the CPU. Fast mode runs a half-precision copy on
+    # the Neural Engine, which cannot run full precision.
+    modes = []
+    if backend == 'fast':
+        half = _half_precision_arcface(single_partition, model_hash) if single_partition is not None else None
+        if half is not None:
+            modes.append(('fast', half, 'CPUAndNeuralEngine'))
+        else:
+            logger.warning('Half-precision ArcFace unavailable; using full precision')
+    modes.append(('exact', single_partition if single_partition is not None else str(model_path), 'ALL'))
+    for mode, source, compute_units in modes:
         try:
             cache_dir = cache_root / (f'{model_hash}-{ort.__version__}'
                                       + ('-single-partition-1' if single_partition is not None else '')
-                                      + ('-fast-1' if mode == 'fast' else ''))
+                                      + ('-fast-2' if mode == 'fast' else ''))
             cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             options = ort.SessionOptions()
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
             # This model's batch dimension is named 'None'; each request is one face.
             options.add_free_dimension_override_by_name('None', 1)
-            accelerated = ort.InferenceSession(
-                single_partition if single_partition is not None else str(model_path), sess_options=options, providers=[
-                ('CoreMLExecutionProvider', {'ModelFormat':model_format, 'MLComputeUnits':'ALL',
+            accelerated = ort.InferenceSession(source, sess_options=options, providers=[
+                ('CoreMLExecutionProvider', {'ModelFormat':'MLProgram', 'MLComputeUnits':compute_units,
                                              'ModelCacheDirectory':str(cache_dir)}),
                 'CPUExecutionProvider',
             ])

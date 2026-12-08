@@ -16,13 +16,13 @@ everyone to re-enroll. Two speedups keep the model:
   any test below. This saves about 3–4% per face; detection, which this does not
   change, is about half of a frame's work.
 - **Opt-in fast mode: `IDENTIQ_INFERENCE_BACKEND=fast`.** On Apple silicon this
-  runs the same model in half precision: **2.8× faster per face** (5.35 ms to
-  1.93 ms) and about **25–35% less time per attendance frame**. Its accuracy is
-  equal on every benchmark below and it accepted no extra impostor or
-  lookalike, but scores move by up to ±0.0064. At exactly the 0.65 cutoff,
-  that makes about 0.1–0.2% of single genuine frames need another frame
-  (details below). Startup compares it with the CPU; if the cosine similarity is
-  below 0.998 it uses the default full-precision path instead. Other computers
+  runs a half-precision copy of the same model on the Neural Engine: **3.1×
+  faster per face** (5.35 ms to 1.72 ms) and **28–41% less time per attendance
+  frame**. Its accuracy is equal on every benchmark below, and it accepted no
+  extra impostor or look-alike. Scores move by up to ±0.0065, so at exactly the
+  0.65 cutoff about 0.14% of genuine single frames need another frame (details
+  below). Startup compares it with the CPU. If the cosine similarity is below
+  0.998, the app uses the default full-precision path instead. Other computers
   ignore this setting and keep CPU inference. Face detection always runs at full
   precision.
 
@@ -56,7 +56,7 @@ runs; CPU uses the app's 5-thread setting):
 | Model | Core ML | CPU | LFW | SLLFW look-alikes | TAR @ FAR 1e-4 | TAR @ FAR 1e-5 | 1:N rank-1 | 1:N open set, 1% false alarms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **ArcFace R50 (installed)** | 5.35 ms | 14.9 ms | **99.85** | **99.72** | 99.943 | **99.903** | 99.27 | 99.10 |
-| ArcFace R50, fast mode (fp16) | **1.93 ms** | – | **99.85** | **99.72** | 99.943 | **99.904** | 99.27 | 99.10 |
+| ArcFace R50, fast mode (fp16) | **1.72 ms** | – | **99.85** | **99.72** | 99.943 | **99.904** | 99.27 | 99.10 |
 | ArcFace R100 (`antelopev2` glintr100) | 9.72 ms | 26.8 ms | 99.83 | **99.72** | **99.956** | 99.895 | **99.33** | **99.21** |
 | EdgeFace-Base | 4.49 ms | 6.0 ms | **99.85** | 99.63 | 99.925 | 99.856 | 99.04 | 98.69 |
 | EdgeFace-S (γ=0.5) | 3.80 ms | 3.8 ms | 99.70 | 99.00 | 99.857 | 99.618 | 98.81 | 96.83 |
@@ -88,22 +88,29 @@ End-to-end in the same 1280×720 JPEG frames with all 13,233 LFW faces:
 
 | | Default (full precision) | Fast mode (half precision) |
 | --- | --- | --- |
-| Median frame, decode to embedding | 8.65 ms | 5.71 ms |
-| Saved check-in through Flask (`benchmark_checkin.py`, 20 runs) | 11.1 ms (was 11.6 ms) | 8.3 ms |
-| LFW / SLLFW 10-fold | 99.85 / 99.62 | 99.85 / 99.65 |
+| Median frame, decode to embedding | 8.65 ms | 5.14 ms |
+| Saved check-in through Flask (`benchmark_checkin.py`, 20 runs) | 11.0 ms (was 11.6 ms) | 7.9 ms |
+| LFW / SLLFW 10-fold | 99.85 / 99.62 | 99.85 / 99.63 |
 | TAR @ FAR 1e-5 | 99.912 | 99.912 |
 | Look-alike pairs accepted by the app rule | 0 of 3,000 | 0 of 3,000 |
 | 1:N wrong-person / never-enrolled accepts by the app rule | 1 / 6 | 1 / 6 |
-| Genuine pairs at or above 0.65 | 69.06% | 68.93% |
+| Genuine pairs at or above 0.65 | 69.06% | 68.92% |
 
-Every fast-mode face pattern had cosine similarity of at least 0.99959 with the
+Every fast-mode face pattern had cosine similarity of at least 0.9995 with the
 full-precision one. Existing enrollments were made at full precision, so the
 mixed case was measured too: fast-mode probes against full-precision
 enrollments, across all 175 million ordered LFW pairs. The largest score change
-was 0.0064. 1,650 pairs crossed 0.65, all within that distance of the cutoff,
-in both directions. With the app rule, the same impostors were accepted, and
-correct 1:N accepts fell from 2,007 to 2,002 of 3,435 probes (those faces need
+was 0.0065. No different-person pair rose to 0.65 or above, and one fell below
+it. 607 same-person pairs rose above the cutoff and 1,062 fell below it, all
+within 0.0065 of it. With the app rule, the same impostors were accepted, and
+correct 1:N accepts fell from 2,007 to 2,004 of 3,435 probes (those faces need
 another frame). Because the score change is not zero, fast mode is opt-in.
+
+Core ML's older NeuralNetwork format also runs half precision on the Neural
+Engine. It measured 1.93 ms per face with the same accuracy. Fast mode instead
+converts the model's weights to half precision and uses the current ML Program
+format. Letting Core ML choose any device for that model took 2.26 ms, and the
+GPU alone took 3.77 ms, so fast mode requests the Neural Engine.
 
 ### Tried and rejected
 
