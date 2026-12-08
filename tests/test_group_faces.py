@@ -80,7 +80,7 @@ def test_parallel_inference_propagates_errors_without_returning_partial_matches(
         detector._embedding_pool=pool
         with pytest.raises(FaceError,match='Cannot read this face'):
             detector.extract_group(smooth_image())
-        assert not detector._detector_lock.locked()
+        assert not detector._wide_detector.lock.locked()
         detector.recognizer=Recognizer()
         assert detector.extract_group(smooth_image())['ready_count']==2
 

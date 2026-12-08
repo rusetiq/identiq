@@ -56,6 +56,23 @@ test('shared preview reduces traffic on a slow connection and recovers after sta
   assert.equal(h.room.previewOptions().limited,true);
 });
 
+test('a busy recognition CPU on a fast LAN keeps shared frames moving',async()=>{
+  const h=harness();await h.flush();
+  h.state.scanning=true;
+  h.room.snapshot={viewers:1};
+  const scan={request_ms:240,processing_ms:215,upload_ms:10,recorded_at:Date.now()};
+  h.context.window.IdentiqScan={last:()=>scan};
+  assert.equal(h.room.previewOptions().interval,100);
+  assert.equal(h.room.previewOptions().width,224);
+  scan.upload_ms=160;
+  assert.equal(h.room.previewOptions().interval,250);
+  scan.upload_ms=10;
+  h.context.navigator.connection={saveData:true};
+  assert.equal(h.room.previewOptions().interval,250);
+  h.room.snapshot.viewers=0;
+  assert.equal(h.room.previewOptions().interval,1000);
+});
+
 test('a backed-up preview socket skips capture instead of queuing more video',async()=>{
   const h=harness();await h.flush();
   h.room.snapshot={source_id:'source',client_id:'source',viewers:1};

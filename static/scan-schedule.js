@@ -32,6 +32,7 @@ window.IdentiqScan = (() => {
       recorded_at:Date.now(),
       request_ms:Number.isFinite(requestMs) ? Math.max(0,Math.round(requestMs)) : null,
       processing_ms:Number.isFinite(data.processing_ms) ? Math.max(0,data.processing_ms) : null,
+      upload_ms:Number.isFinite(data.upload_ms) ? Math.max(0,data.upload_ms) : null,
       face_count:Number.isFinite(data.face_count) ? Math.max(0,Math.floor(data.face_count)) : data.box ? 1 : 0,
     };
   }
@@ -70,20 +71,29 @@ window.IdentiqScan = (() => {
   // rechecked by the server; a box or a queue key is never match evidence.
   function faceBuffer() {
     const queues=new Map();let warmup=[],targets=[];
+    let entryAt = null;
+    const isWalkbyFrame = frame => frame.enteredScene || frame.entryFollowup;
     const prune = (items, now) => {
       const fresh = items.filter(item => now - item.capturedAt <= 1500);
       if (fresh.length <= 4) return fresh;
-      // A slow scan can outlast a walk-by. Reserve its first changed frame
-      // while keeping the latest three for movement and confirmation.
+      // The first changed frame may only show part of a face. Keep a second
+      // exposure from the pass even after the doorway has emptied again.
+      const early = fresh.slice(0, -2).filter(isWalkbyFrame);
+      if (early.length >= 2) return [early[0], early[1], ...fresh.slice(-2)];
       const older = fresh.slice(0, -3);
-      return [older.find(item => item.enteredScene) || older.at(-1), ...fresh.slice(-3)];
+      return [older.find(isWalkbyFrame) || older.at(-1), ...fresh.slice(-3)];
     };
     return {
       push(frame) {
+        if (frame.enteredScene) entryAt = frame.capturedAt;
+        else if (entryAt !== null && frame.capturedAt - entryAt >= 30) {
+          frame.entryFollowup = frame.capturedAt - entryAt <= 120;
+          entryAt = null;
+        }
         // When someone enters, give their full scene priority over queued
         // compact views of the empty doorway. Preserve provisional evidence.
         if (frame.enteredScene && !targets.length) {
-          while (warmup[0]?.stillEmpty) warmup.shift();
+          while (warmup[0]?.stillEmpty && !warmup[0].entryFollowup) warmup.shift();
         }
         warmup=prune([...warmup,frame],frame.capturedAt);
         for(const id of targets)queues.set(id,prune([...(queues.get(id)||[]),frame],frame.capturedAt));
@@ -100,7 +110,7 @@ window.IdentiqScan = (() => {
         warmup=prune(warmup,now);
         let oldest = warmup[0] || null;
         if (preferRecentStill && !targets.length) {
-          oldest = warmup.find(frame => !frame.sampledStill) || warmup.at(-1) || null;
+          oldest = warmup.find(frame => isWalkbyFrame(frame) || !frame.sampledStill) || warmup.at(-1) || null;
         }
         for(const [id,items] of queues){
           const fresh=prune(items,now);queues.set(id,fresh);
@@ -116,8 +126,16 @@ window.IdentiqScan = (() => {
       hasRecentIdle(now, size) {
         return warmup.some(frame => frame.stillEmpty && frame.maxSide >= size && now - frame.capturedAt < 250);
       },
+      readyEntry(now, remove = false) {
+        if (targets.length) return null;
+        warmup = prune(warmup, now);
+        const entry = warmup.find(isWalkbyFrame);
+        if (!entry?.image || entry.encoding) return null;
+        if (remove) warmup = warmup.filter(frame => frame.capturedAt > entry.capturedAt);
+        return entry;
+      },
       has(now){return prune(warmup,now).length>0 || [...queues.values()].some(items=>prune(items,now).length>0);},
-      clear(){queues.clear();warmup=[];targets=[];},
+      clear(){queues.clear();warmup=[];targets=[];entryAt=null;},
     };
   }
   // Arm the callback at capture time so the camera and server can work in parallel.

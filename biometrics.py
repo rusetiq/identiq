@@ -189,19 +189,37 @@ def _recognizer_for_device(model_path, cache_root):
         return cpu, False
 
 
+class NativeYuNet:
+    """Keep two recent input sizes so OpenCV can reuse inference buffers."""
+
+    def __init__(self, model_path):
+        self.model_path = str(model_path)
+        self.lock = threading.Lock()
+        self.detectors = OrderedDict()
+
+    def detect(self, image):
+        size = (image.shape[1], image.shape[0])
+        with self.lock:
+            detector = self.detectors.get(size)
+            if detector is None:
+                if len(self.detectors) == 2:
+                    self.detectors.popitem(last=False)
+                detector = cv2.FaceDetectorYN.create(
+                    self.model_path, '', size, .75, .3, max(80, MAX_FACES * 4))
+                self.detectors[size] = detector
+            self.detectors.move_to_end(size)
+            _, faces = detector.detect(image)
+            return faces.copy() if faces is not None else np.empty((0, 15), dtype=np.float32)
+
+
 class FaceEngine:
     def __init__(self, model_dir):
-        self._detector_lock = threading.Lock()
-        self._compact_lock = threading.Lock()
-        self._detail_lock = threading.Lock()
         detector_path = model_dir / 'face_detection_yunet_2023mar.onnx'
-        detector_args = (str(detector_path),
-                         "", (640, 480), 0.75, 0.3, max(80, MAX_FACES * 4))
-        self.detector = cv2.FaceDetectorYN.create(*detector_args)
-        # YuNet can reuse its inference buffers across scans of the same size.
-        # Keep compact scans from resizing the detector used for wide frames.
-        self.compact_detector = cv2.FaceDetectorYN.create(*detector_args)
-        self.detail_detector = cv2.FaceDetectorYN.create(*detector_args)
+        # Keep independent OpenCV buffers for compact, wide, and detail
+        # inference when adaptive capture alternates between resolutions.
+        self._compact_detector = NativeYuNet(detector_path)
+        self._wide_detector = NativeYuNet(detector_path)
+        self._detail_detector = NativeYuNet(detector_path)
         model_path = model_dir / "arcface_w600k_r50.onnx"
         if not model_path.is_file():
             raise FaceError("models_missing", "Install the research face model: python scripts/download_models.py")
@@ -303,20 +321,13 @@ class FaceEngine:
             if faces is not None:
                 faces[:, :14] /= scale
                 return faces
-        # YuNet stores the input size on the detector. Keep sizing and
-        # detection together, then release it before quality checks or ArcFace.
-        if max_side > 960:
-            detector, lock = self.detail_detector, self._detail_lock
-        elif max_side <= 640:
-            detector, lock = self.compact_detector, self._compact_lock
+        if max_side <= 640:
+            detector = self._compact_detector
+        elif max_side <= 960:
+            detector = self._wide_detector
         else:
-            detector, lock = self.detector, self._detector_lock
-        with lock:
-            detector.setInputSize((detector_image.shape[1], detector_image.shape[0]))
-            _, faces = detector.detect(detector_image)
-            if faces is None:
-                return np.empty((0, 15), dtype=np.float32)
-            faces = faces.copy()
+            detector = self._detail_detector
+        faces = detector.detect(detector_image)
         faces[:, :14] /= scale
         return faces
 

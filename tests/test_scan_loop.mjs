@@ -109,7 +109,8 @@ test('an empty result preserves frames captured while its inference ran',async()
   assert.equal(timers.size,0);
 });
 
-async function runBufferedWalkby({encodingInProgress = false, slowUpload = false, stalledEncoding = false, entry = false} = {}) {
+async function runBufferedWalkby({encodingInProgress = false, slowUpload = false, stalledEncoding = false,
+  entry = false, delayedEntry = false, sharedIdle = false} = {}) {
   let time = 0, nextID = 0;
   const callbacks = new Map(), requests = [], elements = new Map(), rendered = [], captures = [];
   const captureCanvas = {}, compactCanvas = {};
@@ -126,11 +127,12 @@ async function runBufferedWalkby({encodingInProgress = false, slowUpload = false
       callback(time, {mediaTime: video.currentTime});
     }
   };
-  let finishEncoding, tickFallback;
+  let finishEncoding, tickFallback, releaseIdle;
   const imageName = image => image?.label || image;
   const state = {scanning:false, stream:{}, generation:0, movementMode:'check_in', attendanceCaptureIntervalMs:17};
   const context = vm.createContext({
-    window:{}, state, AbortController, Promise, performance:{now:()=>time},
+    window:sharedIdle ? {sharedRoom:{snapshot:{scanner_id:'scanner'}, scanContext:()=>({})}} : {},
+    state, AbortController, Promise, performance:{now:()=>time},
     crypto:{randomUUID:()=> 'scanner'}, captureCanvas, connectionIssues:new Set(),
     document:{createElement:()=>compactCanvas},
     $:id => {
@@ -154,12 +156,25 @@ async function runBufferedWalkby({encodingInProgress = false, slowUpload = false
     apiFrame:async (path, payload, signal, onScan) => {
       const result = {face_count:0, faces:[], code:'no_face', processing_ms:40};
       requests.push({time, images:(payload.images || [payload.image]).map(imageName), age:payload.capture_age_ms});
+      if (sharedIdle) {
+        if (requests.length === 1) setImmediate(() => newFrame(120));
+        if (requests.length === 2) {
+          setImmediate(() => newFrame(138));
+          return new Promise(resolve => { releaseIdle = () => resolve(result); });
+        }
+        if (requests.length === 3) {
+          assert.equal(payload.image, 'frame at 138');
+          releaseIdle();
+          state.stream = null;
+        }
+        return result;
+      }
       if (requests.length === 1) {
         newFrame(19);
         await new Promise(setImmediate);
         newFrame(36);
         await new Promise(setImmediate);
-        time = stalledEncoding ? 70 : 40;
+        time = delayedEntry ? 150 : stalledEncoding ? 70 : 40;
         if (stalledEncoding) {
           video.currentTime = time / 1000;
           tickFallback();
@@ -172,7 +187,7 @@ async function runBufferedWalkby({encodingInProgress = false, slowUpload = false
             await new Promise(setImmediate);
           }
         } else state.stream = null;
-      } else if (entry) {
+      } else if (entry && !delayedEntry) {
         if (requests.length === 3) state.stream = null;
       } else if (encodingInProgress) {
         finishEncoding();
@@ -189,23 +204,31 @@ async function runBufferedWalkby({encodingInProgress = false, slowUpload = false
     },
   });
   vm.runInContext(fs.readFileSync('static/scan-schedule.js', 'utf8'), context);
-  if (entry) {
+  if (entry || sharedIdle) {
     const create = context.window.IdentiqScan.captureSize;
     context.window.IdentiqScan.captureSize = (...args) => {
       const settings = create(...args);
-      Object.defineProperty(settings, 'enteredScene', {get:() => time === 19});
+      Object.defineProperty(settings, 'enteredScene', {get:() => time === (sharedIdle ? 138 : 19)});
+      if (sharedIdle) Object.defineProperty(settings, 'stillEmpty', {get:() => time === 120});
       return settings;
     };
   }
   const source = fs.readFileSync('static/app.js', 'utf8');
   vm.runInContext(source.slice(source.indexOf('async function scan('), source.indexOf('async function showGroupResults(')), context);
-  await context.scan(1);
+  await context.scan(1, sharedIdle);
+  if (sharedIdle) {
+    assert.deepEqual(requests.map(request=>request.images), [['frame at 0'],['frame at 120'],['frame at 138']]);
+    assert.deepEqual(rendered, ['frame at 0', 'frame at 138']);
+    assert.equal(callbacks.size, 0);
+    return;
+  }
   const resumedAt = stalledEncoding ? 70 : 40;
   assert.deepEqual(requests, [
     {time:0, images:['frame at 0'], age:0},
+    delayedEntry ? {time:150, images:['frame at 19','frame at 36'], age:undefined} :
     encodingInProgress || slowUpload || entry ? {time:resumedAt, images:['frame at 19'], age:resumedAt-19} :
       {time:40, images:['frame at 19', 'frame at 36'], age:undefined},
-    ...(entry ? [{time:40, images:['frame at 36'], age:4}] : []),
+    ...(entry && !delayedEntry ? [{time:40, images:['frame at 36'], age:4}] : []),
     ...(slowUpload ? [{time:121, images:['frame at 36'], age:85}] : []),
   ]);
   assert.deepEqual(rendered, encodingInProgress ? ['frame at 0', 'frame at 19'] :
@@ -221,6 +244,8 @@ async function runBufferedWalkby({encodingInProgress = false, slowUpload = false
 }
 
 test('a walk-by entry uploads before its following confirmation frame', () => runBufferedWalkby({entry:true}));
+test('a delayed walk-by sends its ready backup in the same request', () => runBufferedWalkby({entry:true,delayedEntry:true}));
+test('a shared walk-by can upload while a still-scene probe is in inference', () => runBufferedWalkby({sharedIdle:true}));
 test('a ready walk-by frame uploads while a newer frame encodes', () => runBufferedWalkby({encodingInProgress:true}));
 test('the scan loop renders streamed frames once and in order', () => runBufferedWalkby());
 test('slow uploads send large frames separately in capture order', () => runBufferedWalkby({slowUpload:true}));

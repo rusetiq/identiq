@@ -107,6 +107,22 @@ def test_wide_detection_skips_only_verified_flat_images():
     assert detections[:2] == [960, 1920]
 
 
+def test_native_detector_reuses_two_recent_sizes(monkeypatch):
+    sizes = []
+    def create(_path, _config, size, *_limits):
+        sizes.append(size)
+        def detect(frame):
+            assert size == frame.shape[:2][::-1]
+            return None, np.ones((1, 15), dtype=np.float32)
+        return SimpleNamespace(detect=detect)
+    monkeypatch.setattr(biometrics.cv2, 'FaceDetectorYN', SimpleNamespace(create=create))
+    detector = biometrics.NativeYuNet('model.onnx')
+    for size in (512, 640, 512, 480, 512, 640):
+        frame = np.zeros((288, size, 3), dtype=np.uint8)
+        assert detector.detect(frame).shape == (1, 15)
+    assert sizes == [(512, 288), (640, 288), (480, 288), (640, 288)]
+
+
 def test_accelerated_warmup_prepares_compact_yunet_sizes(monkeypatch):
     from yunet_acceleration import CoreMLYuNet
 

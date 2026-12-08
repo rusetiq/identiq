@@ -388,10 +388,25 @@ test('a short entry stays buffered through a long scan and expires with the othe
   for (let time=0; time<=340; time+=17) buffer.push({capturedAt:time, enteredScene:time===34});
   const remaining = [];
   for (let frame; (frame = buffer.take(340)); ) remaining.push(frame.capturedAt);
-  assert.deepEqual(remaining,[34,306,323,340]);
+  assert.deepEqual(remaining,[34,68,323,340]);
   buffer.push({capturedAt:350,enteredScene:true});
   buffer.push({capturedAt:1851});
   assert.equal(buffer.take(1851).capturedAt,1851);
+});
+
+test('a second exposure survives a busy scanner after the initial frame is sent', () => {
+  const buffer = scheduling().faceBuffer();
+  buffer.push({capturedAt:0, enteredScene:true});
+  assert.equal(buffer.take(0).capturedAt,0);
+  for (let time=17; time<=340; time+=17) {
+    buffer.push({capturedAt:time, sampledStill:true, stillEmpty:true});
+  }
+  assert.equal(buffer.take(340,false,true).capturedAt,34);
+  buffer.clear();
+  buffer.push({capturedAt:500, enteredScene:true});
+  buffer.clear();
+  buffer.push({capturedAt:534});
+  assert.equal(buffer.take(534).entryFollowup,undefined);
 });
 
 test('a slow first response cannot fill the rapid buffer with full-size idle frames', () => {

@@ -395,7 +395,7 @@ function createWalkbyLog() {
       }
       previous = '';
     },
-    record(capturedAt, lines, movementSaved = false) {
+    record(capturedAt, lines, movementSaved = false, timing = {}) {
       const message = lines.join(' · ');
       if (message === previous) return;
       if (!previous) {
@@ -406,7 +406,15 @@ function createWalkbyLog() {
       const row = document.createElement('li');
       const time = clock.format(performance.timeOrigin + capturedAt);
       row.textContent = `${time} · Pass ${pass} · ${message || 'No face in frame'}`;
-      if (movementSaved) row.textContent += ` · ${Math.round(performance.now() - firstCapture)} ms from first visible frame to saved response`;
+      if (movementSaved) {
+        const captureMs = Math.round(capturedAt - firstCapture);
+        const responseMs = Math.round(performance.now() - firstCapture);
+        row.textContent += ` · matching frame +${captureMs} ms, saved response +${responseMs} ms from first detected frame`;
+        if (Number.isFinite(timing.captureWaitMs) && Number.isFinite(timing.processingMs)) {
+          row.textContent += ` · held before upload ${Math.round(timing.captureWaitMs)} ms · server request ${Math.round(timing.processingMs)} ms`;
+          if (Number.isFinite(timing.uploadMs)) row.textContent += ` including ${Math.round(timing.uploadMs)} ms upload`;
+        }
+      }
       list.prepend(row);
       if (list.children.length > 100) list.lastElementChild.remove();
     },
@@ -601,6 +609,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
     return {image, capturedAt, maxSide, enteredScene:captureSize.enteredScene, stillEmpty:captureSize.stillEmpty};
   };
   let bufferEncodings = 0, prioritizeEntryUntil = -Infinity;
+  let idleRequestInFlight = false, wakeForEntry = null;
   const captureIntervalMs = state.attendanceCaptureIntervalMs || 205;
   async function bufferFrame(mediaTime, origin = 'display') {
     if (!state.scanning || generation !== state.generation || !state.stream || connectionIssues.has('api')) return;
@@ -631,6 +640,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
           bufferEncodings--;
         }
       }
+      if (captured.image && (captured.enteredScene || captured.entryFollowup)) wakeForEntry?.();
     } catch (error) { }
   }
   // Some browsers advance the video without delivering a timely frame callback.
@@ -676,10 +686,18 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         capturedAt = captured.capturedAt;
         const dequeueAt = performance.now();
         const captures = [captured];
+        const quietSharedProbe = sharedExecution && rapidCheckIn && verifiedEmpty && !videoEncoder &&
+          captured.stillEmpty && !captured.entryFollowup;
         if (attendanceSessionId && !videoEncoder) {
-          // Give the first full-detail frame of a walk-by the CPU before
-          // submitting later frames. Those remain queued for confirmation.
-          while (captures.length < 3 && !(rapidCheckIn && captures.at(-1).enteredScene)) {
+          // Send a fresh entry immediately. If it already waited behind an
+          // earlier scan, send one ready backup with it on an uncongested link.
+          // The server can recognize both while returning results in capture order.
+          let burstLimit = 3;
+          if (quietSharedProbe)
+            burstLimit = 1;
+          else if (rapidCheckIn && captured.enteredScene)
+            burstLimit = !uploadBudget.constrained && dequeueAt - capturedAt >= 75 ? 2 : 1;
+          while (captures.length < burstLimit) {
             const next = pendingFrames.take(dequeueAt, true);
             if (!next) break;
             if (rapidCheckIn && !uploadBudget.allows(captures.map(item => item.image), next.image)) {
@@ -687,6 +705,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
               break;
             }
             captures.push(next);
+            if (rapidCheckIn && next.enteredScene) break;
           }
         }
         if (videoEncoder?.enabled && videoEncoder.has(captured.image))
@@ -708,7 +727,8 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
         }
         if (images.some(image => !image)) throw Object.assign(new Error('The camera could not capture a frame.'), { code: 'quality' });
         const image = images[0];
-        const captureAge = frame => Math.max(0, requestStarted - frame.capturedAt);
+        let submittedAt = requestStarted;
+        const captureAge = frame => Math.max(0, submittedAt - frame.capturedAt);
         recognitionPayload = attendanceSessionId ? attendancePayload(image, captureAge(captured)) : { image, person_id: selected ? Number(selected) : null };
         let upload = videoEncoder && image.type === 'application/vnd.identiq.vp9' ? {...recognitionPayload, video_sequence:videoEncoder.sequence} : recognitionPayload;
         if (captures.length > 1) {
@@ -720,7 +740,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
           if (!state.scanning || generation !== state.generation || !captures[index]) return;
           const frame = captures[index];
           liveTracker.accept(scan, images[index], frame.capturedAt, false);
-          await showGroupResults(scan, groupStreaks, attendanceSessionId, frame.capturedAt);
+          await showGroupResults(scan, groupStreaks, attendanceSessionId, frame.capturedAt, captureAge(frame));
         };
         let onScan;
         if (captures.length > 1 && rapidCheckIn) {
@@ -734,7 +754,39 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
           prioritizeEntryUntil = performance.now() + 80;
         let response;
         try {
-          response = await apiFrame(group ? "/api/recognize/group" : "/api/recognize", upload, scanAbort.signal, onScan);
+          const endpoint = group ? "/api/recognize/group" : "/api/recognize";
+          if (quietSharedProbe && !idleRequestInFlight) {
+            deferredFrame = pendingFrames.readyEntry(performance.now(), true);
+            if (deferredFrame) continue;
+            // A periodic empty-doorway probe can still be in inference when a
+            // walk-by arrives. Allow one entry ahead of it. The server checks
+            // capture order before applying either result.
+            idleRequestInFlight = true;
+            const settled = apiFrame(endpoint, upload, scanAbort.signal)
+              .then(data => ({data}), error => ({error}))
+              .finally(() => { idleRequestInFlight = false; });
+            const entry = new Promise(resolve => {
+              wakeForEntry = () => {
+                if (pendingFrames.readyEntry(performance.now())) resolve({entered: true});
+              };
+            });
+            let first;
+            try {
+              wakeForEntry();
+              first = await Promise.race([settled, entry]);
+            } finally {
+              wakeForEntry = null;
+            }
+            if (first.entered) {
+              deferredFrame = pendingFrames.readyEntry(performance.now(), true);
+              if (deferredFrame) continue;
+              first = await settled;
+            }
+            if (first.error) throw first.error;
+            response = first.data;
+          } else {
+            response = await apiFrame(endpoint, upload, scanAbort.signal, onScan);
+          }
         } catch (error) {
           if (!retryFrame || error.code !== 'video_unavailable' ||
               generation !== state.generation || scanAbort.signal.aborted) {
@@ -745,7 +797,8 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
           // Reuse the captured pixels while their original timestamp is fresh.
           videoEncoder.disable();
           const jpeg = await videoEncoder.jpeg(retryFrame);
-          const age = performance.now() - capturedAt;
+          submittedAt = performance.now();
+          const age = captureAge(captured);
           if (!jpeg || age > maxCaptureAgeMs || generation !== state.generation) continue;
           images[0] = jpeg;
           response = await apiFrame('/api/recognize/group', attendancePayload(jpeg, age), scanAbort.signal);
@@ -823,7 +876,7 @@ async function scan(attendanceSessionId = null, sharedExecution = false) {
   }
 }
 
-async function showGroupResults(data, streaks, sessionId, capturedAt) {
+async function showGroupResults(data, streaks, sessionId, capturedAt, captureWaitMs) {
   const seen = new Set(data.faces.filter(face => face.status === 'matched').map(face => face.person.id));
   for (const id of streaks.keys()) if (!seen.has(id)) streaks.delete(id);
   let confirmed = 0, confirming = 0; const newlyPresent = [], alreadyPresent = [], provisional = [], highlights = [], cameraNames = [];
@@ -872,7 +925,9 @@ async function showGroupResults(data, streaks, sessionId, capturedAt) {
     cameraNames.push({ id: face.person?.id, name, detail, matched, status: face.status });
     highlights.push({ box: face.box, matched, status: face.status, label: name });
   }
-  if (sessionId) walkbyLog.record(capturedAt, logLines, newlyPresent.length > 0);
+  if (sessionId) walkbyLog.record(capturedAt, logLines, newlyPresent.length > 0, {
+    captureWaitMs, processingMs:data.processing_ms, uploadMs:data.upload_ms,
+  });
   renderFaceRows($("scan-face-results"), cameraNames,
     person => `scan-face-row ${person.matched ? 'confirmed' : person.status === 'matched' ? 'confirming' : 'warning'}`);
   showCameraNames(cameraNames, sessionId);

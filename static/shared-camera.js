@@ -126,10 +126,20 @@ class SharedRoom {
   previewOptions(){
     const link=navigator.connection,scan=window.IdentiqScan?.last();
     const scanBudgetMs=state.scanning ? 150 : 1000;
+    const slowScan=scan && Date.now()-scan.recorded_at<15000 && scan.request_ms>scanBudgetMs;
+    // Server processing includes reading the upload. Count that part as
+    // transfer time when deciding how much bandwidth is free for the viewer.
+    const hasTiming=Number.isFinite(scan?.processing_ms) && Number.isFinite(scan?.upload_ms);
+    const slowTransfer=slowScan && (!hasTiming ||
+      scan.request_ms-Math.max(0,scan.processing_ms-scan.upload_ms)>scanBudgetMs);
     const limited=!!(link?.saveData || ['slow-2g','2g'].includes(link?.effectiveType)
       || link?.downlink>0 && link.downlink<1.5
-      || scan && Date.now()-scan.recorded_at<15000 && scan.request_ms>scanBudgetMs);
+      || slowTransfer);
     if(!this.snapshot?.viewers)return {interval:1000,width:160,quality:.4,limited};
+    // With a busy recognition CPU, send smaller previews more often. At the
+    // same aspect ratio this costs about as many JPEG pixels per second as
+    // the bandwidth-limited 360px feed. Scan captures use a separate canvas.
+    if(slowScan && !limited)return {interval:100,width:224,quality:.55,limited:false};
     return {interval:limited ? 250 : 50,width:limited?360:480,quality:limited ? .5 : .65,limited};
   }
   prioritizeEntry(now){
@@ -147,7 +157,7 @@ class SharedRoom {
     const canvas=this.canvas,width=options.width,height=Math.max(1,Math.min(Math.round(width*1.125),Math.round(width*$('viewfinder').clientHeight/$('viewfinder').clientWidth)));
     if(canvas.width!==width || canvas.height!==height){canvas.width=width;canvas.height=height;}
     const ctx=canvas.getContext('2d'),scale=Math.max(canvas.width/video.videoWidth,canvas.height/video.videoHeight),w=video.videoWidth*scale,h=video.videoHeight*scale;
-    ctx.fillStyle='#24282e';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.save();ctx.translate(canvas.width,0);ctx.scale(-1,1);ctx.drawImage(video,(canvas.width-w)/2,(canvas.height-h)/2,w,h);ctx.restore();
+    ctx.save();ctx.translate(canvas.width,0);ctx.scale(-1,1);ctx.drawImage(video,(canvas.width-w)/2,(canvas.height-h)/2,w,h);ctx.restore();
     const overlay=$('overlay');if(liveTracker.overlayHasContent!==false && overlay.width && overlay.height)ctx.drawImage(overlay,0,0,canvas.width,canvas.height);
     const socket=this.socket,key=this.resumeKey;
     // Use the same bounded worker fallback as the scanner when native JPEG
@@ -187,7 +197,9 @@ class SharedRoom {
         this.previewFps=Math.round(this.displayedFrames*1000/(now-this.fpsSince));
         this.fpsSince=now;this.displayedFrames=0;
       }
-      $('feed-resolution').textContent=feed.naturalWidth+' × '+feed.naturalHeight+(this.previewFps==null?'':' · '+this.previewFps+' FPS');
+      const resolution=$('feed-resolution');
+      const label=feed.naturalWidth+' × '+feed.naturalHeight+(this.previewFps==null?'':' · '+this.previewFps+' FPS');
+      if(resolution.textContent!==label)resolution.textContent=label;
       this.finishPreview?.();this.finishPreview=null;
     };
     feed.onerror=()=>{this.finishPreview?.();this.finishPreview=null;};

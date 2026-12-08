@@ -1,4 +1,5 @@
 import threading
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -10,15 +11,22 @@ from test_app import setup, image
 
 class Detector:
     def __init__(self, faces): self.faces = faces
-    def setInputSize(self, size): self.size = size
     def detect(self, image): return None, self.faces
 
 
 def engine(faces):
     result = FaceEngine.__new__(FaceEngine)
-    result._detector_lock = result._compact_lock = result._detail_lock = threading.Lock()
     result._embedding_slots = threading.BoundedSemaphore(2)
-    result.detector = result.compact_detector = result.detail_detector = Detector(faces)
+    result.detector = Detector(faces)
+    lock = threading.Lock()
+
+    def detect(image):
+        with lock:
+            _, detections = result.detector.detect(image)
+            return np.empty((0, 15), dtype=np.float32) if detections is None else detections.copy()
+
+    detector = SimpleNamespace(detect=detect, lock=lock)
+    result._compact_detector = result._wide_detector = result._detail_detector = detector
     return result
 
 

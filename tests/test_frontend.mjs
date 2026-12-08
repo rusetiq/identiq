@@ -216,7 +216,7 @@ test('walk-by log separates visits and ignores repeated frames and idle time', (
     children: rows, prepend: row => rows.unshift(row), replaceChildren: () => { rows.length = 0; },
     get lastElementChild() { return {remove: () => rows.pop()}; },
   };
-  const context = vm.createContext({$: () => list, document: {createElement: () => ({})}, performance: {timeOrigin: 1000}});
+  const context = vm.createContext({$: () => list, document: {createElement: () => ({})}, performance: {timeOrigin: 1000, now: () => 305}});
   const source = fs.readFileSync('static/app.js', 'utf8');
   vm.runInContext(source.slice(source.indexOf('function createWalkbyLog('), source.indexOf('async function scan(')), context);
   const log = vm.runInContext('walkbyLog', context);
@@ -225,6 +225,9 @@ test('walk-by log separates visits and ignores repeated frames and idle time', (
     log.record(index, text ? [text] : []);
   assert.deepEqual(rows.map(row => row.textContent.slice(row.textContent.indexOf('Pass'))),
     ['Pass 2 · Check-in saved', 'Pass 1 · No face in frame', 'Pass 1 · Blurry face']);
+  log.record(50, ['Second check-in saved'], true, {captureWaitMs:14,processingMs:26,uploadMs:5});
+  assert.match(rows[0].textContent, /matching frame \+45 ms, saved response \+300 ms/);
+  assert.match(rows[0].textContent, /held before upload 14 ms · server request 26 ms including 5 ms upload/);
   for (let i = 0; i < 120; i++) log.record(i, [String(i)]);
   assert.equal(rows.length, 100);
   log.start(2);
