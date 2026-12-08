@@ -49,6 +49,12 @@ All measurements were taken on 9 December 2026 on the development Mac (Apple M5,
 - **End-to-end check.** For the app paths, every LFW photo was also placed in a
   1280×720 frame, JPEG-encoded and passed through `decode_frame`, Core ML YuNet
   (compact and detail passes), alignment and ArcFace.
+- **Reproducing.** `scripts/benchmark_recognition.py` repeats the end-to-end
+  check for the backend selected by `IDENTIQ_INFERENCE_BACKEND`. It downloads
+  and verifies the public data outside the repository, and never reads the
+  identity database. Use `--save` on one run and `--compare` on another to count
+  threshold crossings between backends. Its 10-fold scores choose thresholds
+  only from training folds, so its LFW figure is 99.83 rather than 99.85.
 
 Recognition accuracy (%) and time per face (single face, warm, median of 200
 runs; CPU uses the app's 5-thread setting):
@@ -104,7 +110,8 @@ was 0.0065. No different-person pair rose to 0.65 or above, and one fell below
 it. 607 same-person pairs rose above the cutoff and 1,062 fell below it, all
 within 0.0065 of it. With the app rule, the same impostors were accepted, and
 correct 1:N accepts fell from 2,007 to 2,004 of 3,435 probes (those faces need
-another frame). Because the score change is not zero, fast mode is opt-in.
+another frame). When enrollments were also made in fast mode, the count was
+1,998. Because the score change is not zero, fast mode is opt-in.
 
 Core ML's older NeuralNetwork format also runs half precision on the Neural
 Engine. It measured 1.93 ms per face with the same accuracy. Fast mode instead
