@@ -194,6 +194,8 @@ Styling is delivered inside each HTML page, with an exact CSP hash, so it does n
 
 Shared preview now uses a smaller 480-pixel image at up to two frames per second. On a slow recent scan request, a reported low-bandwidth connection or Data Saver, it uses 360 pixels and at most one frame per second. A backed-up socket drops preview captures rather than continually queuing them. This changes the remote viewing preview; recognition requests keep their existing image resolution and JPEG quality, and all attendance safeguards still apply.
 
+The server keeps each device's connection open between requests and closes it after 60 seconds without one, so camera frames no longer wait for a new connection and HTTPS handshake every time. On a 20 ms Wi-Fi round trip a 250 KB frame now reaches the server in about 22 ms instead of 76 ms.
+
 **Connection check** makes five small requests, reports how many succeeded and the slowest successful response, and stops when the dialog closes. Follow-up requests have a 2.5-second deadline. These are HTTP reachability samples, not a Wi-Fi signal measurement or proof of continuous connectivity. Compare results downstairs and upstairs with the camera page kept open.
 
 If the entire app becomes unreachable only upstairs, school IT needs to verify upstairs access-point coverage, roaming and routing/firewall access to the attendance laptop's configured IP and port 8443 (and 8080 if HTTP viewing is used). Keep the laptop awake and the server running. An internet connection alone does not establish access to the private attendance server. Caching and smaller previews reduce app traffic; they cannot repair a missing network route or coverage gap. Live recognition cannot mark attendance while the laptop is unreachable.

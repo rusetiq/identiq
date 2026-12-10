@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 import shutil
 import socket
+from keepalive import KeepAliveHandler
 from startup_check import STARTUP_BLOCKED, StartupCheckError
 
 NETWORK_SETTINGS=ROOT/'data'/'network.json'
@@ -88,7 +89,7 @@ class NetworkListeners:
 class CameraHTTPSServer(ThreadedWSGIServer):
     """Keep slow TLS handshakes out of the listener's accept loop."""
     def __init__(self, host, port, app, certificate, key):
-        super().__init__(host,port,app)
+        super().__init__(host,port,app,KeepAliveHandler)
         self.ssl_context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ssl_context.load_cert_chain(certificate,key)
 
@@ -234,9 +235,9 @@ def main():
     try:
         if args.http:
             app.config['PORTAL_COOKIE_SUFFIX']='_http'
-            listeners.add('Local HTTP',make_server('127.0.0.1',args.port,app,threaded=True))
-            listeners.add('Network HTTP',make_server(address,args.port,app,threaded=True))
-            if args.standard_http:listeners.add('Standard HTTP',make_server(address,80,app,threaded=True))
+            listeners.add('Local HTTP',make_server('127.0.0.1',args.port,app,threaded=True,request_handler=KeepAliveHandler))
+            listeners.add('Network HTTP',make_server(address,args.port,app,threaded=True,request_handler=KeepAliveHandler))
+            if args.standard_http:listeners.add('Standard HTTP',make_server(address,80,app,threaded=True,request_handler=KeepAliveHandler))
             certificate,key=certificate_for(address)
             app.config['NETWORK_CERTIFICATE']=str(certificate)
             listeners.add('Tablet HTTPS',CameraHTTPSServer(address,args.https_port,app,str(certificate),str(key)))

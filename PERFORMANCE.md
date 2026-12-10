@@ -52,6 +52,28 @@ unless noted.
 - The LFW benchmark in `scripts/benchmark_recognition.py` could not be run
   because its data host was unreachable from the test machine.
 
+### Over the network
+
+The server used to close the connection after every reply, so each camera frame
+from a tablet paid for a new TCP connection and, on HTTPS, a new TLS handshake.
+It now keeps the connection open between requests (HTTP keep-alive), closes it
+after 60 seconds without a request, and sends replies without waiting for the
+tablet to acknowledge the previous packet.
+
+Measured on the same machine by sending a 250 KB frame over HTTPS through a
+proxy that adds a fixed delay each way. The handshake is included; slow start
+on a real network is not.
+
+| Round trip to the laptop | Before | After |
+| --- | ---: | ---: |
+| 5 ms | 31.5 ms | 7.5 ms |
+| 20 ms | 76.4 ms | 21.8 ms |
+| 50 ms | 166.3 ms | 52.2 ms |
+
+A request whose body was not fully read, a chunked request, a WebSocket and any
+reply that was cut short still close the connection, so one request can never
+leak into the next.
+
 ## 9 December 2026: recognition model benchmark and opt-in fast inference
 
 ### Result
