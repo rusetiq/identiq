@@ -15,6 +15,18 @@ import openvino_acceleration
 ROOT = Path(__file__).resolve().parents[1]
 
 
+GPUS_THAT_LOAD = openvino_acceleration._gpus_that_load
+
+
+@pytest.fixture(autouse=True)
+def graphics_loads_in_child(monkeypatch):
+    # Fake GPUs cannot be loaded by a real child process. Tests of the child
+    # process call GPUS_THAT_LOAD directly.
+    monkeypatch.setattr(openvino_acceleration, '_gpus_that_load', lambda devices, *args: list(devices))
+    # Exactness tests must not depend on how fast this test machine is.
+    monkeypatch.setattr(openvino_acceleration, '_reference_ms', lambda reference, probe: float('inf'))
+
+
 class Port:
     def __init__(self, name):
         self.name = name
@@ -78,7 +90,14 @@ def matching(feed):
     return feed.reshape(len(feed), -1)[:, :512] + 2
 
 
-def test_session_keeps_one_request_per_thread_and_returns_requested_outputs():
+def fixed_timing(monkeypatch, face, group=None):
+    face_ms = face if callable(face) else lambda session: face
+    group_ms = group if callable(group) else (lambda session: group) if group is not None else face_ms
+    monkeypatch.setattr(openvino_acceleration, '_face_ms', lambda session, probe: face_ms(session))
+    monkeypatch.setattr(openvino_acceleration, '_group_ms', lambda session, probes: group_ms(session))
+
+
+def test_session_shares_idle_requests_between_threads_and_returns_requested_outputs():
     compiled = Compiled(lambda value: value + 1)
     session = openvino_acceleration.Session(compiled)
     assert [port.name for port in session.get_inputs()] == ['input']
@@ -87,13 +106,32 @@ def test_session_keeps_one_request_per_thread_and_returns_requested_outputs():
     assert np.array_equal(first, [4, 4]) and np.array_equal(second, [2, 2])
     session.run(None, {'input': np.ones(2)})
     assert len(compiled.requests) == 1
+    # Two requests at once need two infer requests ...
+    barrier = threading.Barrier(2)
+    original = compiled.transform
+    def wait_then_transform(value):
+        barrier.wait(timeout=3)
+        return original(value)
+    compiled.transform = wait_then_transform
     with ThreadPoolExecutor(max_workers=2) as pool:
-        barrier = threading.Barrier(2)
-        def run(_):
-            barrier.wait(timeout=3)
-            return session.run(None, {'input': np.ones(2)})
-        list(pool.map(run, range(2)))
-    assert len(compiled.requests) == 3
+        list(pool.map(lambda _: session.run(None, {'input': np.ones(2)}), range(2)))
+    assert len(compiled.requests) == 2
+    # ... and later threads, like new server threads, reuse them.
+    compiled.transform = original
+    for _ in range(3):
+        thread = threading.Thread(target=session.run, args=(None, {'input': np.ones(2)}))
+        thread.start()
+        thread.join()
+    assert len(compiled.requests) == 2
+
+
+def test_session_returns_its_request_after_a_failure():
+    compiled = Compiled(lambda value: 1 / 0)
+    session = openvino_acceleration.Session(compiled)
+    for _ in range(2):
+        with pytest.raises(ZeroDivisionError):
+            session.run(None, {'input': np.ones(2)})
+    assert len(compiled.requests) == 1
 
 
 def test_returned_arrays_are_independent_copies():
@@ -108,7 +146,7 @@ def test_returned_arrays_are_independent_copies():
 def test_arcface_uses_exact_cpu_inference(monkeypatch, tmp_path):
     core = Core(['CPU', 'GPU'], {'CPU': matching, 'GPU': matching})
     monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
-    monkeypatch.setattr(openvino_acceleration, '_median_ms', lambda session, probe: 10)
+    fixed_timing(monkeypatch, 10)
     session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path)
     assert session is not None and list(core.configs) == ['CPU']
     assert core.configs['CPU'] == {'INFERENCE_PRECISION_HINT': 'f32', 'PERFORMANCE_HINT': 'LATENCY'}
@@ -117,15 +155,14 @@ def test_arcface_uses_exact_cpu_inference(monkeypatch, tmp_path):
 def test_arcface_rejects_any_output_change(monkeypatch, tmp_path):
     core = Core(['CPU'], {'CPU': lambda feed: matching(feed) * (1 + 1e-2 * np.sin(np.arange(512)))})
     monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
-    monkeypatch.setattr(openvino_acceleration, '_median_ms', lambda session, probe: 10)
+    fixed_timing(monkeypatch, 10)
     assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path) is None
 
 
 def test_arcface_takes_face_batches_on_cpu_only(monkeypatch, tmp_path):
     core = Core(['CPU', 'GPU.0'], {'CPU': matching, 'GPU.0': matching})
     monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
-    speeds = {'CPU': 10, 'GPU.0': 5}
-    monkeypatch.setattr(openvino_acceleration, '_median_ms', lambda session, probe: speeds[session.compiled.device])
+    fixed_timing(monkeypatch, lambda session: {'CPU': 10, 'GPU.0': 5}[session.compiled.device])
     session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20)
     assert session.compiled.device == 'CPU' and session.batch == 20
     assert core.shapes == {'CPU': '[1..20,3,112,112]'}
@@ -133,20 +170,58 @@ def test_arcface_takes_face_batches_on_cpu_only(monkeypatch, tmp_path):
     assert core.shapes['GPU.0'] == [1, 3, 112, 112]
 
 
-def test_arcface_rejects_batches_that_change_any_face(monkeypatch, tmp_path):
+@pytest.mark.parametrize('drifts_from', [2, 3, 20])
+def test_arcface_keeps_single_faces_when_any_batch_size_changes_a_face(monkeypatch, tmp_path, drifts_from):
     def drifting(feed):
-        return matching(feed) * (1 + (len(feed) > 1) * 1e-2 * np.sin(np.arange(512)))
+        return matching(feed) * (1 + (len(feed) >= drifts_from) * 1e-2 * np.sin(np.arange(512)))
     core = Core(['CPU'], {'CPU': drifting})
     monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
-    monkeypatch.setattr(openvino_acceleration, '_median_ms', lambda session, probe: 10)
-    assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20) is None
-    assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path) is not None
+    fixed_timing(monkeypatch, 10)
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20)
+    assert session is not None and session.batch == 1 and core.shapes['CPU'] == [1, 3, 112, 112]
+
+
+def test_arcface_checks_every_face_of_the_largest_batch(monkeypatch, tmp_path):
+    seen = []
+    def recording(feed):
+        seen.append(len(feed))
+        return matching(feed)
+    core = Core(['CPU'], {'CPU': recording})
+    monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
+    fixed_timing(monkeypatch, 10)
+    assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20).batch == 20
+    assert seen == [1, 1, 2, 20]
+
+
+def test_gpu_must_also_be_faster_for_a_group(monkeypatch, tmp_path):
+    core = Core(['CPU', 'GPU.0'], {'CPU': matching, 'GPU.0': matching})
+    monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
+    fixed_timing(monkeypatch, lambda session: {'CPU': 10, 'GPU.0': 5}[session.compiled.device],
+                 lambda session: {'CPU': 60, 'GPU.0': 55}[session.compiled.device])
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, gpu=True, batch=20)
+    assert session.compiled.device == 'CPU' and session.batch == 20
+
+
+def test_group_timing_follows_how_faces_are_run():
+    calls = []
+    class Timed:
+        def __init__(self, batch):
+            self.batch = batch
+        def get_inputs(self):
+            return [SimpleNamespace(name='data')]
+        def run(self, _names, feed):
+            calls.append(len(feed['data']))
+    probes = openvino_acceleration._probes()
+    openvino_acceleration._group_ms(Timed(20), probes)
+    assert set(calls) == {openvino_acceleration.GROUP_FACES}
+    calls.clear()
+    openvino_acceleration._group_ms(Timed(1), probes)
+    assert set(calls) == {1} and len(calls) % openvino_acceleration.GROUP_FACES == 0
 
 
 def batching_engine(recognizer):
     engine = biometrics.FaceEngine.__new__(biometrics.FaceEngine)
     engine.recognizer = recognizer
-    engine.recognizer_input, engine.recognizer_output = 'data', 'out'
     engine._accelerated = 'openvino'
     engine._model_fallback_lock = threading.Lock()
     engine._embedding_cache = None
@@ -160,7 +235,11 @@ class Batched:
         self.batch = batch
         self.calls = []
 
+    def get_inputs(self):
+        return [SimpleNamespace(name='data')]
+
     def run(self, _names, feed):
+        assert len(feed['data']) <= self.batch, 'batch larger than the model accepts'
         self.calls.append(len(feed['data']))
         return [np.stack([np.resize(face.astype(np.float32), 512) + 1 for face in feed['data']])]
 
@@ -190,6 +269,20 @@ def test_batched_faces_reuse_cached_embeddings():
     assert recognizer.calls == [1, 2] and np.array_equal(vectors[0], first)
 
 
+def test_group_keeps_the_batched_model_it_started_with(monkeypatch):
+    # Another request's CPU fallback replaces the recognizer mid-frame. This
+    # frame keeps its batched model instead of reading the CPU model's size.
+    recognizer, cpu = Batched(20), SimpleNamespace(run=lambda *args: pytest.fail('CPU model got a batch'))
+    engine = batching_engine(recognizer)
+    face_blob = engine._face_blob
+    def swap_then_prepare(image, face):
+        engine.recognizer = cpu
+        return face_blob(image, face)
+    engine._face_blob = swap_then_prepare
+    vectors, _ = engine._embed_faces(np.full((160, 160, 3), 90, np.uint8), faces(3))
+    assert recognizer.calls == [3] and len(vectors) == 3
+
+
 def test_batched_faces_fall_back_to_cpu_together(monkeypatch):
     class Broken(Batched):
         def run(self, names, feed):
@@ -199,7 +292,7 @@ def test_batched_faces_fall_back_to_cpu_together(monkeypatch):
     engine = batching_engine(Broken(20))
     engine._model_path = 'model.onnx'
     vectors, _ = engine._embed_faces(np.full((160, 160, 3), 90, np.uint8), faces(3))
-    assert cpu.calls == [3] and engine.recognizer is cpu and engine._accelerated is False
+    assert cpu.calls == [1, 1, 1] and engine.recognizer is cpu and engine._accelerated is False
     assert all(np.isfinite(vector).all() and abs(np.linalg.norm(vector) - 1) < 1e-6 for vector in vectors)
 
 
@@ -213,8 +306,7 @@ def test_arcface_rejects_non_finite_output(monkeypatch, tmp_path):
 def test_gpu_is_only_used_when_requested_exact_and_clearly_faster(monkeypatch, tmp_path, gpu_ms, chosen):
     core = Core(['CPU', 'GPU.0'], {'CPU': matching, 'GPU.0': matching}, failing=() if gpu_ms else ('GPU.0',))
     monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
-    speeds = {'CPU': 10, 'GPU.0': gpu_ms}
-    monkeypatch.setattr(openvino_acceleration, '_median_ms', lambda session, probe: speeds[session.compiled.device])
+    fixed_timing(monkeypatch, lambda session: {'CPU': 10, 'GPU.0': gpu_ms}[session.compiled.device])
     session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, gpu=True)
     assert session.compiled.device == ('GPU.0' if chosen == 'GPU' else 'CPU')
     if gpu_ms:
@@ -265,7 +357,7 @@ def configure_windows(monkeypatch, backend=None):
         monkeypatch.setenv('IDENTIQ_INFERENCE_BACKEND', backend)
 
 
-@pytest.mark.parametrize('backend, gpu', [(None, False), ('fast', False), ('gpu', True)])
+@pytest.mark.parametrize('backend, gpu', [(None, True), ('fast', True), ('gpu', True), ('no-gpu', False)])
 def test_windows_uses_openvino_after_its_check(monkeypatch, tmp_path, backend, gpu):
     configure_windows(monkeypatch, backend)
     cpu, accelerated, calls = object(), object(), []
@@ -350,6 +442,30 @@ def test_openvino_face_batches_match_single_faces_on_real_weights():
         assert np.abs(expected - biometrics.normalize(row)).max() < 1e-5
 
 
+def test_openvino_yunet_rejects_a_colour_order_mistake(monkeypatch):
+    from yunet_acceleration import CpuYuNet
+    detector_path, _ = models()
+    monkeypatch.setattr(CpuYuNet, '_use_session', lambda self, session, width, height: True)
+    detector = openvino_acceleration.OpenVinoYuNet(detector_path, openvino_acceleration.runtime())
+    session = detector._session(detector_path.read_bytes(), 640, 384)
+    assert detector._use_session(session, 640, 384)
+    monkeypatch.setattr(detector, '_input', lambda image: np.ascontiguousarray(image[:, :, ::-1])[None])
+    assert not detector._use_session(session, 640, 384)
+
+
+def test_openvino_yunet_check_accepts_the_real_model_at_every_size(monkeypatch):
+    # Rosetta 2 runs OpenVINO's multithreaded x86 detector kernels with small
+    # run-to-run differences that Intel processors do not show (PERFORMANCE.md),
+    # so one thread keeps this test about the check rather than the machine.
+    monkeypatch.setitem(openvino_acceleration.EXACT, 'INFERENCE_NUM_THREADS', 1)
+    from yunet_acceleration import CpuYuNet
+    monkeypatch.setattr(CpuYuNet, '_use_session', lambda self, session, width, height: True)
+    detector_path, _ = models()
+    detector = openvino_acceleration.OpenVinoYuNet(detector_path, openvino_acceleration.runtime())
+    detector.warm_compact()
+    assert len(detector.sessions) == 8
+
+
 def test_openvino_yunet_finds_the_same_faces_as_opencv():
     import cv2
     detector_path, _ = models()
@@ -359,3 +475,86 @@ def test_openvino_yunet_finds_the_same_faces_as_opencv():
     native = cv2.FaceDetectorYN.create(str(detector_path), '', (1280, 720), .75, .3, 80).detect(frame)[1]
     found = detector._detect_with(session, frame, 1280, 736)
     assert len(native) and found.shape == native.shape and np.allclose(found, native, atol=.001)
+
+
+@pytest.mark.parametrize('returncode, stdout, loaded', [
+    (0, '{"GPU.0": true, "GPU.1": "driver error"}\n', ['GPU.0']),
+    (0, 'some driver noise\n{"GPU.0": true}\n', ['GPU.0']),
+    (-11, '', []),                     # the driver crashed the child
+    (0, 'not json', []),
+])
+def test_graphics_is_loaded_in_a_child_process_first(monkeypatch, tmp_path, returncode, stdout, loaded):
+    calls = []
+    def run(command, **options):
+        calls.append((command, options))
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr='')
+    monkeypatch.setattr(openvino_acceleration.subprocess, 'run', run)
+    assert GPUS_THAT_LOAD(['GPU.0', 'GPU.1'], tmp_path / 'm.onnx', tmp_path) == loaded
+    (command, options), = calls
+    assert command[0] == sys.executable and command[-2:] == ['GPU.0', 'GPU.1']
+    assert options['timeout'] == openvino_acceleration.GPU_PROBE_SECONDS
+
+
+def test_a_stuck_graphics_driver_is_skipped(monkeypatch, tmp_path):
+    def run(command, **options):
+        raise subprocess.TimeoutExpired(command, options['timeout'])
+    monkeypatch.setattr(openvino_acceleration.subprocess, 'run', run)
+    assert GPUS_THAT_LOAD(['GPU'], tmp_path / 'm.onnx', tmp_path) == []
+
+
+def test_no_child_process_without_graphics(monkeypatch, tmp_path):
+    monkeypatch.setattr(openvino_acceleration.subprocess, 'run', lambda *a, **k: pytest.fail('child started'))
+    assert GPUS_THAT_LOAD([], tmp_path / 'm.onnx', tmp_path) == []
+
+
+def test_graphics_probe_script_runs_in_a_child(tmp_path):
+    # The child imports this module and reports devices it could load.
+    _, arcface = models()
+    loaded = GPUS_THAT_LOAD(['GPU.99'], arcface, tmp_path)
+    assert loaded == []
+
+
+def test_graphics_that_cannot_load_is_never_compiled_in_the_server(monkeypatch, tmp_path):
+    core = Core(['CPU', 'GPU.0'], {'CPU': matching, 'GPU.0': matching})
+    monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
+    monkeypatch.setattr(openvino_acceleration, '_gpus_that_load', lambda devices, *args: [])
+    fixed_timing(monkeypatch, lambda session: {'CPU': 10, 'GPU.0': 1}[session.compiled.device])
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, gpu=True, batch=20)
+    assert session.compiled.device == 'CPU' and list(core.configs) == ['CPU']
+
+
+def test_chosen_graphics_keeps_the_verified_processor_model_as_fallback(monkeypatch, tmp_path):
+    core = Core(['CPU', 'GPU.0'], {'CPU': matching, 'GPU.0': matching})
+    monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
+    fixed_timing(monkeypatch, lambda session: {'CPU': 10, 'GPU.0': 5}[session.compiled.device])
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, gpu=True, batch=20)
+    assert session.device == 'GPU.0' and session.batch == 1
+    assert session.fallback.device == 'CPU' and session.fallback.batch == 20 and session.fallback.fallback is None
+
+
+def test_graphics_failure_switches_to_the_processor_model_first(monkeypatch):
+    class Broken(Batched):
+        def run(self, names, feed):
+            raise RuntimeError('device lost')
+    processor = Batched(20)
+    graphics = Broken(1)
+    graphics.fallback = processor
+    engine = batching_engine(graphics)
+    engine._model_path = 'model.onnx'
+    monkeypatch.setattr(biometrics, '_cpu_recognizer', lambda path: pytest.fail('left OpenVINO'))
+    vector = engine._run_recognizer(np.zeros((1, 3, 112, 112), np.float32))
+    assert engine.recognizer is processor and engine._accelerated == 'openvino'
+    assert vector.shape == (1, 512) and processor.calls == [1]
+    # Later group frames use the processor's batches again.
+    vectors, _ = engine._embed_faces(np.full((160, 160, 3), 90, np.uint8), faces(3))
+    assert processor.calls == [1, 3] and len(vectors) == 3
+
+
+def test_openvino_is_skipped_when_it_is_not_faster_than_onnxruntime(monkeypatch, tmp_path):
+    core = Core(['CPU'], {'CPU': matching})
+    monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
+    fixed_timing(monkeypatch, 10)
+    monkeypatch.setattr(openvino_acceleration, '_reference_ms', lambda reference, probe: 9)
+    assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20) is None
+    monkeypatch.setattr(openvino_acceleration, '_reference_ms', lambda reference, probe: 11)
+    assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20) is not None

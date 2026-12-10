@@ -273,16 +273,27 @@ FAST_MIN_COSINE = 0.998
 
 
 def _recognizer_for_device(model_path, cache_root):
-    """Use the same ArcFace model on Apple silicon, with a verified CPU fallback.
+    """Pick the fastest way to run the same ArcFace model, checked against the CPU model.
 
-    IDENTIQ_INFERENCE_BACKEND=cpu uses the CPU. IDENTIQ_INFERENCE_BACKEND=fast
-    opts into half-precision inference on the Neural Engine, about three times
-    faster per face; see PERFORMANCE.md for its measured accuracy. If it cannot
-    be prepared or fails its startup check, full-precision Core ML is used.
+    Returns (session, accelerated): accelerated is 'coreml' on Apple silicon,
+    'openvino' on Intel and AMD PCs, or False for onnxruntime on the CPU.
+
+    On Apple silicon, Core ML runs the model at full precision.
+    IDENTIQ_INFERENCE_BACKEND=fast opts into half-precision inference on the
+    Neural Engine, about three times faster per face; see PERFORMANCE.md for its
+    measured accuracy. If it cannot be prepared or fails its startup check,
+    full-precision Core ML is used.
+
+    On Intel and AMD PCs, OpenVINO runs the model at full precision on the
+    processor, with every face of a frame in one batch. Intel graphics is tried
+    as well and used only if its results match and it is clearly faster;
+    IDENTIQ_INFERENCE_BACKEND=no-gpu skips it.
+
+    IDENTIQ_INFERENCE_BACKEND=cpu uses onnxruntime on the CPU everywhere.
     """
     cpu = _cpu_recognizer(model_path)
     backend = os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').strip().lower()
-    if backend not in ('', 'cpu', 'fast', 'gpu'):
+    if backend not in ('', 'cpu', 'fast', 'gpu', 'no-gpu'):
         logger.warning('Unknown IDENTIQ_INFERENCE_BACKEND %r; using the default inference backend', backend)
     use_coreml = (platform.system() == 'Darwin' and platform.machine() == 'arm64'
                   and backend != 'cpu'
@@ -291,7 +302,7 @@ def _recognizer_for_device(model_path, cache_root):
         if backend != 'cpu':
             import openvino_acceleration
             accelerated = openvino_acceleration.arcface(
-                model_path, cpu, cache_root.parent, gpu=backend == 'gpu', batch=MAX_FACES)
+                model_path, cpu, cache_root.parent, gpu=backend != 'no-gpu', batch=MAX_FACES)
             if accelerated is not None:
                 return accelerated, 'openvino'
         return cpu, False
@@ -394,8 +405,6 @@ class FaceEngine:
         elif available_cpus >= 4:
             from yunet_acceleration import CpuYuNet
             self._accelerated_detector = CpuYuNet(detector_path, available_cpus)
-        self.recognizer_input = self.recognizer.get_inputs()[0].name
-        self.recognizer_output = self.recognizer.get_outputs()[0].name
         self._embedding_cache = OrderedDict()
         self._embedding_cache_lock = threading.Lock()
         self.embedding_workers = min(4, available_cpus)
@@ -462,23 +471,26 @@ class FaceEngine:
                 while len(cache) > MAX_FACES * 4:
                     cache.popitem(last=False)
 
-    def _batched_embeddings(self, image, faces):
+    def _batched_embeddings(self, image, faces, session):
         prepared = [self._face_blob(image, face) for face in faces]
         vectors = [cached for _, cached, _ in prepared]
         pending = [index for index, vector in enumerate(vectors) if vector is None]
-        size = self.recognizer.batch
+        size = session.batch
         for start in range(0, len(pending), size):
             chunk = pending[start:start + size]
-            rows = self._run_recognizer(np.concatenate([prepared[index][2] for index in chunk]))
+            rows = self._run_recognizer(np.concatenate([prepared[index][2] for index in chunk]), session)
             for index, row in zip(chunk, rows):
                 vectors[index] = normalize(row)
                 self._remember_embedding(prepared[index][0], vectors[index])
         return vectors
 
-    def _run_recognizer(self, blob):
-        session = self.recognizer
+    def _run_recognizer(self, blob, session=None):
+        """Embed a batch of aligned faces; retry on the CPU if acceleration fails."""
+        session = self.recognizer if session is None else session
         try:
-            result = session.run([self.recognizer_output], {self.recognizer_input: blob})[0]
+            # Take tensor names from the session itself: after a CPU fallback
+            # they can differ from the accelerated model's.
+            result = session.run(None, {session.get_inputs()[0].name: blob})[0]
             # An invalid accelerated output must not become a match. Retry it
             # on the CPU just as we do for an execution failure.
             for row in np.asarray(result).reshape(len(blob), -1):
@@ -489,11 +501,22 @@ class FaceEngine:
                 raise
             with self._model_fallback_lock:
                 if self._accelerated and session is self.recognizer:
-                    logger.warning('Accelerated inference failed; switching to CPU inference')
-                    self.recognizer = _cpu_recognizer(self._model_path)
-                    self._accelerated = False
+                    # Intel graphics keeps its verified processor model as a
+                    # fallback; anything else falls back to onnxruntime.
+                    replacement = getattr(session, 'fallback', None)
+                    if replacement is not None:
+                        logger.warning('Graphics inference failed; switching to processor inference')
+                        self.recognizer = replacement
+                    else:
+                        logger.warning('Accelerated inference failed; switching to CPU inference')
+                        self.recognizer = _cpu_recognizer(self._model_path)
+                        self._accelerated = False
                 session = self.recognizer
-            return session.run([self.recognizer_output], {self.recognizer_input: blob})[0]
+        # The CPU model takes one face per call.
+        name = session.get_inputs()[0].name
+        if getattr(session, 'batch', 1) >= len(blob):
+            return session.run(None, {name: blob})[0]
+        return np.concatenate([session.run(None, {name: face[None]})[0] for face in blob])
 
     def _detect_at_size(self, image, max_side):
         height, width = image.shape[:2]
@@ -634,10 +657,13 @@ class FaceEngine:
         pool = getattr(self, '_embedding_pool', None)
         if pool is None:
             return [self._arcface_embedding(image, face) for face in faces], None
-        if len(faces) > 1 and getattr(self.recognizer, 'batch', 1) > 1:
+        # Read the recognizer once: a CPU fallback on another thread can
+        # replace it with a model that takes one face at a time.
+        session = self.recognizer
+        if len(faces) > 1 and getattr(session, 'batch', 1) > 1:
             with self._embedding_slots:
                 frame_id = frame_fingerprint(image) if fingerprint and image.flags.c_contiguous else None
-                return self._batched_embeddings(image, faces), frame_id
+                return self._batched_embeddings(image, faces, session), frame_id
         # Bound outstanding work across requests as well as the worker count.
         # Single-face requests use the same pool as groups.
         with self._embedding_slots:

@@ -360,7 +360,6 @@ def test_invalid_accelerated_output_is_retried_on_cpu(monkeypatch):
     engine=biometrics.FaceEngine.__new__(biometrics.FaceEngine)
     engine.recognizer=Session(np.zeros(512));engine._accelerated=True
     engine._model_path='model';engine._model_fallback_lock=threading.Lock()
-    engine.recognizer_input='input';engine.recognizer_output='output'
     result=engine._run_recognizer(np.zeros((1,3,112,112)))
     assert engine.recognizer is cpu and not engine._accelerated
     assert np.array_equal(result,cpu.vector.reshape(1,-1))
@@ -369,6 +368,8 @@ def test_invalid_accelerated_output_is_retried_on_cpu(monkeypatch):
 def test_concurrent_runtime_failures_retry_on_one_cpu_session(monkeypatch):
     barrier=threading.Barrier(2)
     class FailingSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name='input')]
         def run(self, outputs, feed):
             barrier.wait(timeout=3)
             raise RuntimeError('Acceleration failed')
@@ -377,7 +378,6 @@ def test_concurrent_runtime_failures_retry_on_one_cpu_session(monkeypatch):
     engine=biometrics.FaceEngine.__new__(biometrics.FaceEngine)
     engine.recognizer=FailingSession();engine._accelerated=True
     engine._model_path='model';engine._model_fallback_lock=threading.Lock()
-    engine.recognizer_input='input';engine.recognizer_output='output'
     with ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(engine._run_recognizer, [np.zeros((1,3,112,112))]*2))
     assert len(calls)==1 and engine.recognizer is cpu and not engine._accelerated

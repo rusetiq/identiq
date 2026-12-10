@@ -1,3 +1,105 @@
+## 11 December 2026: OpenVINO review fixes, Intel graphics, and rejected INT8
+
+### Result
+
+- **Fixes from the review of the OpenVINO change.** A frame with several faces
+  no longer fails if OpenVINO stops working mid-frame: the CPU retry now runs one
+  face at a time, as the CPU model requires, and a frame keeps the batched model
+  it started with if another request falls back at the same moment. Infer
+  requests are shared by all threads instead of being created again by every new
+  server thread. Startup now checks every face of a 20-face batch, not only a
+  batch of two, and keeps one-face OpenVINO if only batches differ. OpenVINO is
+  only used if it is faster than onnxruntime on that computer. The detector
+  check compares every raw OpenVINO output with OpenCV's run of the same model
+  on a noise image; the earlier check used a frame without faces, so a wrong
+  colour order or layout could have passed. `run.sh` no longer stops when no
+  OpenVINO wheel exists for a Linux system.
+- **Intel graphics, at full precision, by default.** If the PC has Intel
+  graphics, ArcFace is first loaded on it in a separate process, so a faulty
+  graphics driver cannot crash or hang the server. It must match the CPU model
+  like the processor path and be at least 20% faster for one face and for a
+  group of six; otherwise the processor is used. If graphics inference fails
+  later, the app switches to the verified processor model.
+  `IDENTIQ_INFERENCE_BACKEND=no-gpu` skips graphics.
+- **`scripts/benchmark_backends.py`** times ArcFace on every engine a computer
+  offers and prints the one the app chooses. No Intel PC with graphics was
+  available for this update, so the school PC should run it once.
+
+### Where a frame's time goes
+
+One-face attendance frame on the development Mac (Apple M5), median of 25 warm
+runs, milliseconds:
+
+| Frame | JPEG decode | Detection | Quality | Alignment | ArcFace | Matching | Frame hash | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1280×720, CPU | 0.78 | 5.06 | 0.38 | 0.08 | 16.65 | 0.02 | 1.06 | 24.84 |
+| 1920×1080, CPU | 1.79 | 6.81 | 0.66 | 0.09 | 17.48 | 0.02 | 2.46 | 29.60 |
+| 1280×720, Core ML | 0.76 | 3.14 | 0.36 | 0.08 | 7.66 | 0.02 | 1.03 | 13.16 |
+
+Almost all the time is spent inside the models, which already run in compiled
+C++ (onnxruntime, Core ML or OpenVINO). The Python code around them (header
+check, quality checks, alignment and matching) takes about 0.5 ms, so rewriting
+the app in a compiled language such as Rust would save at most about 2% of a
+frame.
+
+### Rejected: 8-bit (INT8) ArcFace
+
+INT8 is the usual way to make a model 2–4× faster on Intel processors, so it was
+measured carefully. It was rejected because it lowers similarity scores enough
+to cost about one in nine accepted matches at the app's 0.65 cutoff.
+
+Method: ArcFace R50 was quantized with NNCF 2.19 (post-training, performance
+preset, overflow protection on the first layer) using 300 LFW photos of people
+who have only one LFW photo, so no genuine test pair was used for calibration.
+All 13,233 LFW faces were detected and aligned once by the app's own code, and
+the same crops were embedded by the full-precision model and by OpenVINO
+2025.4.1's x86 INT8 kernels (AVX2, `u8` convolutions). No Intel PC was
+available, so the x86 kernels ran under Rosetta 2 on the development Mac. Its
+integer results are exact, but its timings are not representative and are not
+reported. Metrics are those of `scripts/benchmark_recognition.py`.
+
+| | Full precision | INT8 |
+| --- | --- | --- |
+| LFW / SLLFW 10-fold | 99.83 / 99.62 | 99.83 / 99.67 |
+| Look-alike pairs accepted by the app rule | 0 of 3,000 | 0 of 3,000 |
+| TAR @ FAR 1e-5 | 99.912 | 99.900 |
+| Genuine pairs at or above 0.65 | **69.06%** | **60.06%** |
+| 1:N correct / wrong-person / never-enrolled accepts | **2,007** / 1 / 6 | **1,790** / 1 / 6 |
+| Cosine with the full-precision face pattern | – | median 0.983, lowest 0.810 |
+| Largest score change | – | 0.147 |
+
+INT8 added no false accepts, but scores of the same person fell: 26,868 genuine
+pairs dropped below 0.65 and 2,501 rose above it. Correct 1:N accepts fell by
+11%, so more walk-bys would need extra frames, which defeats the purpose. For
+comparison, half precision on the Mac keeps a cosine of at least 0.9995.
+
+Variants that keep parts of the network at full precision did not close the gap
+(cosine with full precision on 20 faces, x86 kernels):
+
+| Variant | Median | Lowest |
+| --- | ---: | ---: |
+| Every layer INT8 | 0.983 | 0.973 |
+| Last layer at full precision | 0.983 | 0.974 |
+| Residual additions and last layer at full precision | 0.989 | 0.980 |
+| First and last layers at full precision | 0.983 | 0.975 |
+| Asymmetric activations, overflow protection everywhere | 0.986 | 0.978 |
+| Quantile activation ranges | 0.983 | 0.929 |
+
+Asymmetric activations without overflow protection on every layer reached
+0.990 with ideal arithmetic but 0.842 on the x86 kernels, because processors
+without VNNI saturate 16-bit sums of 8-bit products.
+
+### Other measurements
+
+- **Under Rosetta 2, OpenVINO 2025.4's multithreaded x86 detector kernels
+  returned different values on repeated runs** of the same input, with raw
+  outputs up to 1.5 apart. They did not with one thread, on native Apple
+  silicon, or for ArcFace. The OpenVINO change found the same detections on an
+  Intel Xeon with OpenVINO 2026.5 (boxes within 0.0002 px over 495 frames), so
+  this is most likely an emulation artifact. On a PC where it did happen, the
+  startup check would most likely reject the affected frame sizes, which then
+  use OpenCV's detector.
+
 ## 10 December 2026: OpenVINO on Windows and Linux PCs
 
 ### Result
