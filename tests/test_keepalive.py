@@ -47,7 +47,8 @@ def build_app():
 
     @sock.route('/ws')
     def ws(connection):
-        connection.send(connection.receive())
+        while True:
+            connection.send(connection.receive())
 
     return app, seen
 

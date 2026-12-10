@@ -52,6 +52,54 @@ unless noted.
 - The LFW benchmark in `scripts/benchmark_recognition.py` could not be run
   because its data host was unreachable from the test machine.
 
+### Opt-in 8-bit fast mode on Intel and AMD PCs
+
+`IDENTIQ_INFERENCE_BACKEND=fast` now also works on Intel and AMD PCs. It runs
+most of ArcFace with 8-bit numbers instead of 32-bit ones. It is off unless you
+set it, and face detection stays at full precision.
+
+| Attendance frame, 1920×1080 | Full precision | 8-bit |
+| --- | ---: | ---: |
+| 1 face (1280×720) | 34 ms | 17 ms |
+| 2 faces | 62 ms | 28 ms |
+| 6 faces | 154 ms | 45 ms |
+| 10 faces | 235 ms | 76 ms |
+| 20 faces | 452 ms | 125 ms |
+
+Same machine as above. With the processor limited to the instructions of a
+12th to 14th generation Core i5 (AVX2 with VNNI), a 20-face frame went from
+704 ms to 288 ms and a one-face frame from 50 ms to 25 ms.
+
+- **Which processors.** It needs 8-bit dot product instructions (VNNI): Intel
+  Core 11th generation or newer, or AMD Ryzen 7000 or newer. Older processors
+  compute 8-bit layers in a different way that moved scores by up to 0.087 in
+  testing, so there the app stays at full precision and logs why.
+- **How much scores move.** On 1,057 held-out face crops, the 8-bit pattern
+  had a cosine similarity of 0.997 (median) and at least 0.982 with the full
+  precision pattern. Comparing an 8-bit face with a full-precision enrollment,
+  the score moved by 0.003 at the median, by under 0.014 for 99% of pairs, and
+  by 0.035 at most. When both sides are 8-bit the figures are 0.004, 0.019 and
+  0.043. Near the 0.65 cutoff a genuine face can need another frame, and a
+  look-alike scoring just under it could rarely move above it; the 0.12 margin
+  and multi-frame confirmation still apply.
+- **Limits of this test.** The test faces came from about a dozen photos, so
+  they cover few people. The LFW benchmark could not be downloaded here. Run
+  `python scripts/benchmark_recognition.py --save default.npy`, then the same
+  command with `IDENTIQ_INFERENCE_BACKEND=fast` and `--compare default.npy`,
+  before relying on it.
+- **How it was made.** NNCF 3.5.0 quantized the installed model while keeping
+  the average cosine drop on a validation set under 0.003, which left 9 of the
+  53 convolutions and some normalization layers at full precision. Only the
+  scales are stored, in the 98 KB `models/arcface_w600k_r50-int8.npz`. At
+  startup the app checks the downloaded model's SHA-256, rebuilds the 8-bit
+  model in memory (about 2 seconds) and compares two test outputs with values
+  saved alongside the scales. If anything differs it uses full precision.
+- **Memory.** About 850 MB after warmup, against 1 GB at full precision.
+- **Tried and rejected.** Quantizing every layer with onnxruntime or NNCF was
+  up to 9× faster per face but moved scores by up to 0.15. A stricter version
+  (cosine drop under 0.0015) moved scores by up to 0.030 but was only 1.6×
+  faster per face with VNNI, against 2.9× for the shipped one.
+
 ### Over the network
 
 The server used to close the connection after every reply, so each camera frame

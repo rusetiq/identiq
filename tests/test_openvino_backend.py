@@ -203,6 +203,85 @@ def test_batched_faces_fall_back_to_cpu_together(monkeypatch):
     assert all(np.isfinite(vector).all() and abs(np.linalg.norm(vector) - 1) < 1e-6 for vector in vectors)
 
 
+class EightBitCore(Core):
+    def __init__(self, eight_bit_output):
+        super().__init__(['CPU'], {'CPU': matching})
+        self.eight_bit_output = eight_bit_output
+        self.compiled = []
+
+    def compile_model(self, model, device, config):
+        eight = getattr(model, 'eight', False)
+        self.compiled.append((eight, model.shape, config))
+        if eight:
+            return Compiled(self.eight_bit_output, device)
+        return super().compile_model(model, device, config)
+
+
+def use_eight_bit(monkeypatch, core, failure=None):
+    built = []
+    def eight_bit(runtime, path):
+        built.append(path)
+        if failure:
+            raise failure
+        model = runtime.read_model(path)
+        model.eight = True
+        return model
+    monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
+    monkeypatch.setattr(openvino_acceleration, 'eight_bit', eight_bit)
+    monkeypatch.setattr(openvino_acceleration, 'eight_bit_expected',
+                        lambda: [openvino_acceleration._unit(close(probe)) for probe in openvino_acceleration._probes()])
+    monkeypatch.setattr(openvino_acceleration, '_median_ms', lambda session, probe: 10)
+    return built
+
+
+def close(feed):
+    return matching(feed) * (1 + .05 * np.sin(np.arange(512)))
+
+
+def test_fast_mode_uses_the_checked_eight_bit_model(monkeypatch, tmp_path):
+    core = EightBitCore(close)
+    built = use_eight_bit(monkeypatch, core)
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20, fast=True)
+    assert built == [tmp_path / 'model.onnx'] and session.batch == 20
+    assert core.compiled == [(True, '[1..20,3,112,112]', openvino_acceleration.EXACT)]
+
+
+def test_fast_mode_falls_back_when_this_processor_gives_other_results(monkeypatch, tmp_path):
+    core = EightBitCore(lambda feed: close(feed) * (1 + .1 * np.cos(np.arange(512))))
+    use_eight_bit(monkeypatch, core)
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20, fast=True)
+    assert session is not None and [eight for eight, _, _ in core.compiled] == [True, False]
+
+
+def test_fast_mode_falls_back_when_the_settings_do_not_fit(monkeypatch, tmp_path):
+    core = EightBitCore(close)
+    use_eight_bit(monkeypatch, core, ValueError('different model'))
+    session = openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, fast=True)
+    assert session is not None and [eight for eight, _, _ in core.compiled] == [False]
+
+
+def test_eight_bit_is_only_tried_in_fast_mode(monkeypatch, tmp_path):
+    core = EightBitCore(close)
+    built = use_eight_bit(monkeypatch, core)
+    assert openvino_acceleration.arcface(tmp_path / 'model.onnx', Reference(), tmp_path, batch=20) is not None
+    assert built == []
+
+
+def test_eight_bit_settings_refuse_another_model(tmp_path):
+    if openvino_acceleration.runtime() is None:
+        pytest.skip('OpenVINO unavailable')
+    other = tmp_path / 'model.onnx'
+    other.write_bytes(b'not arcface')
+    with pytest.raises(ValueError, match='different ArcFace model'):
+        openvino_acceleration.eight_bit(None, other)
+
+
+def test_eight_bit_settings_hold_only_numbers():
+    with np.load(openvino_acceleration.EIGHT_BIT, allow_pickle=False) as data:
+        assert all(data[name].dtype in (np.float32, np.uint8) for name in data.files)
+        assert data['expected'].shape == (2, 512)
+
+
 def test_arcface_rejects_non_finite_output(monkeypatch, tmp_path):
     core = Core(['CPU'], {'CPU': lambda feed: np.full((1, 512), np.nan, np.float32)})
     monkeypatch.setattr(openvino_acceleration, 'runtime', lambda: core)
@@ -265,16 +344,16 @@ def configure_windows(monkeypatch, backend=None):
         monkeypatch.setenv('IDENTIQ_INFERENCE_BACKEND', backend)
 
 
-@pytest.mark.parametrize('backend, gpu', [(None, False), ('fast', False), ('gpu', True)])
-def test_windows_uses_openvino_after_its_check(monkeypatch, tmp_path, backend, gpu):
+@pytest.mark.parametrize('backend, gpu, fast', [(None, False, False), ('fast', False, True), ('gpu', True, False)])
+def test_windows_uses_openvino_after_its_check(monkeypatch, tmp_path, backend, gpu, fast):
     configure_windows(monkeypatch, backend)
     cpu, accelerated, calls = object(), object(), []
     monkeypatch.setattr(biometrics, '_cpu_recognizer', lambda path: cpu)
     monkeypatch.setattr(openvino_acceleration, 'arcface',
-                        lambda path, reference, root, gpu, batch: calls.append((reference, root, gpu, batch)) or accelerated)
+                        lambda path, reference, root, gpu, batch, fast: calls.append((reference, root, gpu, batch, fast)) or accelerated)
     selected = biometrics._recognizer_for_device(tmp_path / 'model.onnx', tmp_path / 'data' / 'coreml-cache')
     assert selected == (accelerated, 'openvino')
-    assert calls == [(cpu, tmp_path / 'data', gpu, biometrics.MAX_FACES)]
+    assert calls == [(cpu, tmp_path / 'data', gpu, biometrics.MAX_FACES, fast)]
 
 
 def test_windows_keeps_cpu_when_openvino_is_unusable(monkeypatch, tmp_path):
@@ -348,6 +427,45 @@ def test_openvino_face_batches_match_single_faces_on_real_weights():
     for crop, row in zip(crops, batched):
         expected = biometrics.normalize(reference.run(None, {reference.get_inputs()[0].name: crop[None]})[0])
         assert np.abs(expected - biometrics.normalize(row)).max() < 1e-5
+
+
+def rows(values):
+    values = np.asarray(values, dtype=np.float32)
+    return values / np.linalg.norm(values, axis=1, keepdims=True)
+
+
+def real_faces(detector_path):
+    import cv2
+    engine = biometrics.FaceEngine.__new__(biometrics.FaceEngine)
+    crops = []
+    for name in ('walkby-preview.jpg', 'group-attendance-preview.jpg', 'live-face-preview.jpg'):
+        frame = cv2.imread(str(ROOT / name))
+        height, width = frame.shape[:2]
+        found = cv2.FaceDetectorYN.create(str(detector_path), '', (width, height), .75, .3, 80).detect(frame)[1]
+        for face in [] if found is None else found:
+            crops.append(engine._face_blob(frame, face)[2])
+    return np.concatenate(crops)
+
+
+def test_eight_bit_arcface_stays_close_on_real_faces():
+    detector, arcface = models()
+    crops = real_faces(detector)
+    assert len(crops) >= 3
+    reference = biometrics._cpu_recognizer(arcface)
+    core = openvino_acceleration.runtime()
+    model = openvino_acceleration.eight_bit(core, arcface)
+    model.reshape('[1..20,3,112,112]')
+    request = core.compile_model(model, 'CPU', openvino_acceleration.EXACT).create_infer_request()
+    probes = np.concatenate(openvino_acceleration._probes())
+    if (rows(request.infer({0: probes})[0]) * openvino_acceleration.eight_bit_expected()).sum(axis=1).min() < .9999:
+        pytest.skip('This processor gives different 8-bit results, so fast mode stays at full precision here')
+    quick = rows(np.array(request.infer({0: crops})[0]))
+    exact = np.stack([biometrics.normalize(reference.run(None, {reference.get_inputs()[0].name: crop[None]})[0])
+                      for crop in crops])
+    assert (quick * exact).sum(axis=1).min() > .97
+    session = openvino_acceleration.arcface(arcface, reference, ROOT / 'data', batch=biometrics.MAX_FACES, fast=True)
+    name = session.get_inputs()[0].name
+    assert np.allclose(rows(session.run(None, {name: crops})[0]), quick, atol=1e-6)
 
 
 def test_openvino_yunet_finds_the_same_faces_as_opencv():

@@ -279,6 +279,8 @@ def _recognizer_for_device(model_path, cache_root):
     opts into half-precision inference on the Neural Engine, about three times
     faster per face; see PERFORMANCE.md for its measured accuracy. If it cannot
     be prepared or fails its startup check, full-precision Core ML is used.
+    On Intel and AMD PCs the same setting opts into an 8-bit ArcFace, which is
+    used only when it gives the checked results on this processor.
     """
     cpu = _cpu_recognizer(model_path)
     backend = os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').strip().lower()
@@ -291,7 +293,8 @@ def _recognizer_for_device(model_path, cache_root):
         if backend != 'cpu':
             import openvino_acceleration
             accelerated = openvino_acceleration.arcface(
-                model_path, cpu, cache_root.parent, gpu=backend == 'gpu', batch=MAX_FACES)
+                model_path, cpu, cache_root.parent, gpu=backend == 'gpu', batch=MAX_FACES,
+                fast=backend == 'fast')
             if accelerated is not None:
                 return accelerated, 'openvino'
         return cpu, False
