@@ -662,8 +662,15 @@ class FaceEngine:
         session = self.recognizer
         if len(faces) > 1 and getattr(session, 'batch', 1) > 1:
             with self._embedding_slots:
-                frame_id = frame_fingerprint(image) if fingerprint and image.flags.c_contiguous else None
-                return self._batched_embeddings(image, faces, session), frame_id
+                # Hash the decoded pixels on another thread while the batch
+                # runs, as the one-face path does.
+                hashed = pool.submit(frame_fingerprint, image) if fingerprint and image.flags.c_contiguous else None
+                try:
+                    vectors = self._batched_embeddings(image, faces, session)
+                finally:
+                    if hashed is not None:
+                        wait([hashed])
+                return vectors, None if hashed is None else hashed.result()
         # Bound outstanding work across requests as well as the worker count.
         # Single-face requests use the same pool as groups.
         with self._embedding_slots:

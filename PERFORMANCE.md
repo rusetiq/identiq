@@ -21,6 +21,13 @@
   group of six; otherwise the processor is used. If graphics inference fails
   later, the app switches to the verified processor model.
   `IDENTIQ_INFERENCE_BACKEND=no-gpu` skips graphics.
+- **Frames with several faces are hashed during inference.** Attendance hashes
+  every decoded frame with SHA-256 to recognise repeated frames. A one-face frame
+  already did this while ArcFace ran; a frame with several faces now does too,
+  instead of before its batch. Processors without SHA instructions, such as
+  10th-generation desktop Core i5s, hash in software. Under x86 emulation that
+  took 5.2 ms at 1280×720 and 11.7 ms at 1920×1080, against 0.8 ms and 1.9 ms
+  natively on the development Mac.
 - **`scripts/benchmark_backends.py`** times ArcFace on every engine a computer
   offers and prints the one the app chooses. No Intel PC with graphics was
   available for this update, so the school PC should run it once.
@@ -91,6 +98,24 @@ without VNNI saturate 16-bit sums of 8-bit products.
 
 ### Other measurements
 
+- **Running a rapid check-in burst's frames one at a time.** With rapid
+  capture, a burst of two or three queued frames is processed concurrently and
+  results stream back in capture order. A clear match can save on the first
+  frame, so a prototype gave each frame's detection and matching the processor
+  in turn. Medians of 13 packed 3-frame bursts at 1280×720 on the development
+  Mac:
+
+  | Inference | Frames | First result | All three |
+  | --- | --- | ---: | ---: |
+  | OpenVINO on the CPU (the PC path, ARM build) | together | 32 ms | 66 ms |
+  | | one at a time | 25–27 ms | 67–74 ms |
+  | onnxruntime on the CPU | together | 41 ms | 42 ms |
+  | | one at a time | 22 ms | 61 ms |
+
+  The first result arrives sooner, but the burst finishes later, which delays
+  the camera's next request. The balance depends on the processor's core
+  count, which the Mac cannot represent, so frames still run together. It is
+  worth measuring on the school PC.
 - **Under Rosetta 2, OpenVINO 2025.4's multithreaded x86 detector kernels
   returned different values on repeated runs** of the same input, with raw
   outputs up to 1.5 apart. They did not with one thread, on native Apple

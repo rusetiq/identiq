@@ -259,6 +259,27 @@ def test_several_faces_share_batched_recognizer_calls():
     assert all(np.array_equal(vector, single) for vector, single in zip(vectors, singles))
 
 
+def test_group_frame_is_hashed_while_its_batch_is_embedded(monkeypatch):
+    started, hashed = threading.Event(), threading.Event()
+    class Waiting(Batched):
+        def run(self, names, feed):
+            started.set()
+            assert hashed.wait(5), 'the frame was not hashed during inference'
+            return super().run(names, feed)
+    def fingerprint(image):
+        assert started.wait(5), 'the frame was hashed before inference started'
+        hashed.set()
+        return 'f' * 64
+    monkeypatch.setattr(biometrics, 'frame_fingerprint', fingerprint)
+    engine = batching_engine(Waiting(20))
+    engine._embedding_pool = ThreadPoolExecutor(1)
+    try:
+        vectors, frame_id = engine._embed_faces(np.full((160, 160, 3), 90, np.uint8), faces(3), fingerprint=True)
+    finally:
+        engine._embedding_pool.shutdown()
+    assert frame_id == 'f' * 64 and len(vectors) == 3
+
+
 def test_batched_faces_reuse_cached_embeddings():
     recognizer = Batched(20)
     engine = batching_engine(recognizer)
