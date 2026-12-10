@@ -282,12 +282,18 @@ def _recognizer_for_device(model_path, cache_root):
     """
     cpu = _cpu_recognizer(model_path)
     backend = os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').strip().lower()
-    if backend not in ('', 'cpu', 'fast'):
+    if backend not in ('', 'cpu', 'fast', 'gpu'):
         logger.warning('Unknown IDENTIQ_INFERENCE_BACKEND %r; using the default inference backend', backend)
     use_coreml = (platform.system() == 'Darwin' and platform.machine() == 'arm64'
                   and backend != 'cpu'
                   and 'CoreMLExecutionProvider' in ort.get_available_providers())
     if not use_coreml:
+        if backend != 'cpu':
+            import openvino_acceleration
+            accelerated = openvino_acceleration.arcface(
+                model_path, cpu, cache_root.parent, gpu=backend == 'gpu', batch=MAX_FACES)
+            if accelerated is not None:
+                return accelerated, 'openvino'
         return cpu, False
     try:
         # The cache contains compiled model weights, never camera frames or
@@ -333,7 +339,7 @@ def _recognizer_for_device(model_path, cache_root):
                 raise ValueError('half-precision model failed the CPU consistency check')
             logger.info('Using %s Core ML for ArcFace inference',
                         'half-precision' if mode == 'fast' else 'full-precision')
-            return accelerated, True
+            return accelerated, 'coreml'
         except Exception as error:
             logger.warning('%s Core ML unavailable: %s', 'Half-precision' if mode == 'fast' else 'Full-precision', error)
     logger.warning('Core ML unavailable; using CPU inference')
@@ -379,9 +385,12 @@ class FaceEngine:
         self.recognizer, self._accelerated = _recognizer_for_device(
             model_path, model_dir.parent / 'data' / 'coreml-cache')
         available_cpus = _available_cpu_count()
-        if self._accelerated:
+        if self._accelerated == 'coreml':
             from yunet_acceleration import CoreMLYuNet
             self._accelerated_detector = CoreMLYuNet(detector_path, model_dir.parent / 'data' / 'coreml-cache')
+        elif self._accelerated == 'openvino':
+            from openvino_acceleration import OpenVinoYuNet, runtime
+            self._accelerated_detector = OpenVinoYuNet(detector_path, runtime())
         elif available_cpus >= 4:
             from yunet_acceleration import CpuYuNet
             self._accelerated_detector = CpuYuNet(detector_path, available_cpus)
@@ -399,7 +408,7 @@ class FaceEngine:
         detector = getattr(self, '_accelerated_detector', None)
         if detector is not None:
             detector.warm_compact()
-        if self._accelerated:
+        if self._accelerated and self._accelerated != 'openvino':
             return
         probe = np.zeros((1, 3, 112, 112), dtype=np.float32)
         with self._embedding_slots:
@@ -412,6 +421,14 @@ class FaceEngine:
         if hasattr(self.recognizer, "alignCrop") and hasattr(self.recognizer, "feature"):
             aligned = self.recognizer.alignCrop(image, face)
             return normalize(self.recognizer.feature(aligned).copy())
+        key, cached, blob = self._face_blob(image, face)
+        if cached is not None:
+            return cached
+        vector = normalize(self._run_recognizer(blob))
+        self._remember_embedding(key, vector)
+        return vector
+
+    def _face_blob(self, image, face):
         landmarks = np.asarray(face[4:14], dtype=np.float32).reshape(5, 2)
         transform, _ = cv2.estimateAffinePartial2D(landmarks, ARCFACE_REFERENCE, method=cv2.LMEDS)
         if transform is None:
@@ -428,20 +445,35 @@ class FaceEngine:
                     if expires <= now:
                         del cache[old_key]
                 if key in cache:
-                    return cache[key][1].copy()
+                    return key, cache[key][1].copy(), None
         # Measure the face itself so a bright background does not hide a
         # backlit face. Avoid the alignment padding and most of the hair.
         aligned = _lift_shadows(aligned, aligned[48:96:2, 32:80:2])
         blob = cv2.dnn.blobFromImage(aligned, 1.0 / 127.5, (112, 112),
                                      (127.5, 127.5, 127.5), swapRB=True)
-        vector = normalize(self._run_recognizer(blob))
+        return key, None, blob
+
+    def _remember_embedding(self, key, vector):
+        cache = getattr(self, '_embedding_cache', None)
         if cache is not None:
             with self._embedding_cache_lock:
                 cache[key] = (time.monotonic() + 1.5, vector.copy())
                 cache.move_to_end(key)
                 while len(cache) > MAX_FACES * 4:
                     cache.popitem(last=False)
-        return vector
+
+    def _batched_embeddings(self, image, faces):
+        prepared = [self._face_blob(image, face) for face in faces]
+        vectors = [cached for _, cached, _ in prepared]
+        pending = [index for index, vector in enumerate(vectors) if vector is None]
+        size = self.recognizer.batch
+        for start in range(0, len(pending), size):
+            chunk = pending[start:start + size]
+            rows = self._run_recognizer(np.concatenate([prepared[index][2] for index in chunk]))
+            for index, row in zip(chunk, rows):
+                vectors[index] = normalize(row)
+                self._remember_embedding(prepared[index][0], vectors[index])
+        return vectors
 
     def _run_recognizer(self, blob):
         session = self.recognizer
@@ -449,14 +481,15 @@ class FaceEngine:
             result = session.run([self.recognizer_output], {self.recognizer_input: blob})[0]
             # An invalid accelerated output must not become a match. Retry it
             # on the CPU just as we do for an execution failure.
-            normalize(result)
+            for row in np.asarray(result).reshape(len(blob), -1):
+                normalize(row)
             return result
         except Exception:
             if not getattr(self, '_accelerated', False) and session is self.recognizer:
                 raise
             with self._model_fallback_lock:
                 if self._accelerated and session is self.recognizer:
-                    logger.warning('Core ML inference failed; switching to CPU inference')
+                    logger.warning('Accelerated inference failed; switching to CPU inference')
                     self.recognizer = _cpu_recognizer(self._model_path)
                     self._accelerated = False
                 session = self.recognizer
@@ -601,6 +634,10 @@ class FaceEngine:
         pool = getattr(self, '_embedding_pool', None)
         if pool is None:
             return [self._arcface_embedding(image, face) for face in faces], None
+        if len(faces) > 1 and getattr(self.recognizer, 'batch', 1) > 1:
+            with self._embedding_slots:
+                frame_id = frame_fingerprint(image) if fingerprint and image.flags.c_contiguous else None
+                return self._batched_embeddings(image, faces), frame_id
         # Bound outstanding work across requests as well as the worker count.
         # Single-face requests use the same pool as groups.
         with self._embedding_slots:

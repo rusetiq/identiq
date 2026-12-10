@@ -1,3 +1,57 @@
+## 10 December 2026: OpenVINO on Windows and Linux PCs
+
+### Result
+
+On Intel and AMD PCs, ArcFace and YuNet now run on Intel's OpenVINO runtime
+instead of onnxruntime and OpenCV. Results are unchanged: OpenVINO is forced to
+full 32-bit precision, and startup compares it with the CPU model before using
+it. Several faces in one frame now go through ArcFace in a single batch.
+
+On the test machine a one-face check-in went from **111 ms to 37 ms** and a
+frame with 6 faces from **417 ms to 142 ms**, about 3× faster.
+
+### Method
+
+Measured on 10 December 2026 on a 4-core Intel Xeon virtual machine (2.7 GHz,
+Linux, Python 3.13, onnxruntime 1.32, OpenVINO 2026.5.1). No Windows PC was
+available. Times are warm medians; frames are 1920×1080 JPEGs at quality 78
+unless noted.
+
+| Work | Before | After |
+| --- | ---: | ---: |
+| ArcFace, one face | 88 ms | 25 ms |
+| Check-in, one face, 1280×720 (`scripts/benchmark_checkin.py`) | 111 ms | 37 ms |
+| Check-in, one face, 1920×1080 | 116 ms | 50 ms |
+| Attendance frame, 1 face, 1280×720 | 104 ms | 35 ms |
+| Attendance frame, 1 small face (second detail pass) | 149 ms | 54 ms |
+| Attendance frame, 2 faces | 159 ms | 66 ms |
+| Attendance frame, 4 faces | 278 ms | 105 ms |
+| Attendance frame, 6 faces | 417 ms | 142 ms |
+| Attendance frame, 10 faces | 691 ms | 228 ms |
+| Attendance frame, 20 faces | 1,311 ms | 433 ms |
+
+- **Where the time went.** ArcFace was about 85% of a one-face frame. OpenVINO
+  runs the same model about 3.5× faster on this processor. Its YuNet path also
+  converts the camera image inside the model, which removes a 12 ms
+  `blobFromImage` step at 1920×1080.
+- **Batching.** One batched ArcFace call for 6 faces took 125 ms against 150 ms
+  for 6 separate calls, with identical outputs. A one-face call is no slower.
+- **Older processors.** With AVX-512 turned off to imitate a typical desktop
+  Core i5, ArcFace took 37 ms per face on the same 4 cores.
+- **Memory.** The face engine uses about 1 GB after warmup, against about
+  0.5 GB before, mostly for the compiled models.
+
+### Accuracy
+
+- 495 one-face frames built from 9 photos at 3 sizes, 5 shifts and 3
+  brightness levels: the same faces were found (boxes within 0.0002 px), and
+  1,115 embeddings differed from onnxruntime by at most 0.0000007. Over 621,055
+  face pairs the largest score change was 0.0000017.
+- 90 group frames with 2 to 20 faces: every face got the same status, and 712
+  batched embeddings differed by at most 0.0000007.
+- The LFW benchmark in `scripts/benchmark_recognition.py` could not be run
+  because its data host was unreachable from the test machine.
+
 ## 9 December 2026: recognition model benchmark and opt-in fast inference
 
 ### Result

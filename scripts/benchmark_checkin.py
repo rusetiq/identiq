@@ -87,7 +87,7 @@ def benchmark(path, runs, *, max_side=1920, brightness=1.0):
             if len(movements) != int(saved) or saved and movements[0]['action'] != 'check_in':
                 raise RuntimeError('The saved check-in does not match the recognition response.')
             attendance.finish(session)
-    return {'runs': runs, 'saved': len(totals), 'missed': runs - len(totals),
+    return {'inference': engine._accelerated or 'cpu', 'runs': runs, 'saved': len(totals), 'missed': runs - len(totals),
             'frame_size': list(camera_size), 'brightness': brightness,
             'one_frame_saves': frame_counts.count(1), 'rapid_capture': attendance.rapid_capture,
             'median_ms': round(statistics.median(totals), 1) if totals else None,
