@@ -1,3 +1,162 @@
+## 10 December 2026: OpenVINO on Windows and Linux PCs
+
+### Result
+
+On Intel and AMD PCs, ArcFace and YuNet now run on Intel's OpenVINO runtime
+instead of onnxruntime and OpenCV. Results are unchanged: OpenVINO is forced to
+full 32-bit precision, and startup compares it with the CPU model before using
+it. Several faces in one frame now go through ArcFace in a single batch.
+
+On the test machine a one-face check-in went from **111 ms to 37 ms** and a
+frame with 6 faces from **417 ms to 142 ms**, about 3× faster.
+
+### Method
+
+Measured on 10 December 2026 on a 4-core Intel Xeon virtual machine (2.7 GHz,
+Linux, Python 3.13, onnxruntime 1.32, OpenVINO 2026.5.1). No Windows PC was
+available. Times are warm medians; frames are 1920×1080 JPEGs at quality 78
+unless noted.
+
+| Work | Before | After |
+| --- | ---: | ---: |
+| ArcFace, one face | 88 ms | 25 ms |
+| Check-in, one face, 1280×720 (`scripts/benchmark_checkin.py`) | 111 ms | 37 ms |
+| Check-in, one face, 1920×1080 | 116 ms | 50 ms |
+| Attendance frame, 1 face, 1280×720 | 104 ms | 35 ms |
+| Attendance frame, 1 small face (second detail pass) | 149 ms | 54 ms |
+| Attendance frame, 2 faces | 159 ms | 66 ms |
+| Attendance frame, 4 faces | 278 ms | 105 ms |
+| Attendance frame, 6 faces | 417 ms | 142 ms |
+| Attendance frame, 10 faces | 691 ms | 228 ms |
+| Attendance frame, 20 faces | 1,311 ms | 433 ms |
+
+- **Where the time went.** ArcFace was about 85% of a one-face frame. OpenVINO
+  runs the same model about 3.5× faster on this processor. Its YuNet path also
+  converts the camera image inside the model, which removes a 12 ms
+  `blobFromImage` step at 1920×1080.
+- **Batching.** One batched ArcFace call for 6 faces took 125 ms against 150 ms
+  for 6 separate calls, with identical outputs. A one-face call is no slower.
+- **Older processors.** With AVX-512 turned off to imitate a typical desktop
+  Core i5, ArcFace took 37 ms per face on the same 4 cores.
+- **Memory.** The face engine uses about 1 GB after warmup, against about
+  0.5 GB before, mostly for the compiled models.
+
+### Accuracy
+
+- 495 one-face frames built from 9 photos at 3 sizes, 5 shifts and 3
+  brightness levels: the same faces were found (boxes within 0.0002 px), and
+  1,115 embeddings differed from onnxruntime by at most 0.0000007. Over 621,055
+  face pairs the largest score change was 0.0000017.
+- 90 group frames with 2 to 20 faces: every face got the same status, and 712
+  batched embeddings differed by at most 0.0000007.
+- The LFW benchmark in `scripts/benchmark_recognition.py` could not be run
+  because its data host was unreachable from the test machine.
+
+### Opt-in 8-bit fast mode on Intel and AMD PCs
+
+`IDENTIQ_INFERENCE_BACKEND=fast` now also works on Intel and AMD PCs. It runs
+most of ArcFace with 8-bit numbers instead of 32-bit ones. It is off unless you
+set it, and face detection stays at full precision.
+
+| Attendance frame, 1920×1080 | Full precision | 8-bit |
+| --- | ---: | ---: |
+| 1 face (1280×720) | 34 ms | 17 ms |
+| 2 faces | 62 ms | 28 ms |
+| 6 faces | 154 ms | 45 ms |
+| 10 faces | 235 ms | 76 ms |
+| 20 faces | 452 ms | 125 ms |
+
+Same machine as above. With the processor limited to the instructions of a
+12th to 14th generation Core i5 (AVX2 with VNNI), a 20-face frame went from
+704 ms to 288 ms and a one-face frame from 50 ms to 25 ms.
+
+- **Which processors.** It needs 8-bit dot product instructions (VNNI): Intel
+  Core 11th generation or newer, or AMD Ryzen 7000 or newer. Older processors
+  compute 8-bit layers in a different way that moved scores by up to 0.087 in
+  testing, so there the app stays at full precision and logs why.
+- **How much scores move.** On 1,057 held-out face crops, the 8-bit pattern
+  had a cosine similarity of 0.997 (median) and at least 0.982 with the full
+  precision pattern. Comparing an 8-bit face with a full-precision enrollment,
+  the score moved by 0.003 at the median, by under 0.014 for 99% of pairs, and
+  by 0.035 at most. When both sides are 8-bit the figures are 0.004, 0.019 and
+  0.043. Near the 0.65 cutoff a genuine face can need another frame, and a
+  look-alike scoring just under it could rarely move above it; the 0.12 margin
+  and multi-frame confirmation still apply.
+- **Limits of this test.** The test faces came from about a dozen photos, so
+  they cover few people. The LFW benchmark could not be downloaded here. Run
+  `python scripts/benchmark_recognition.py --save default.npy`, then the same
+  command with `IDENTIQ_INFERENCE_BACKEND=fast` and `--compare default.npy`,
+  before relying on it.
+- **How it was made.** NNCF 3.5.0 quantized the installed model while keeping
+  the average cosine drop on a validation set under 0.003, which left 9 of the
+  53 convolutions and some normalization layers at full precision. Only the
+  scales are stored, in the 98 KB `models/arcface_w600k_r50-int8.npz`. At
+  startup the app checks the downloaded model's SHA-256, rebuilds the 8-bit
+  model in memory (about 2 seconds) and compares two test outputs with values
+  saved alongside the scales. If anything differs it uses full precision.
+- **Memory.** About 850 MB after warmup, against 1 GB at full precision.
+- **Tried and rejected.** Quantizing every layer with onnxruntime or NNCF was
+  up to 9× faster per face but moved scores by up to 0.15. A stricter version
+  (cosine drop under 0.0015) moved scores by up to 0.030 but was only 1.6×
+  faster per face with VNNI, against 2.9× for the shipped one.
+
+### Over the network
+
+The server used to close the connection after every reply, so each camera frame
+from a tablet paid for a new TCP connection and, on HTTPS, a new TLS handshake.
+It now keeps the connection open between requests (HTTP keep-alive), closes it
+after 60 seconds without a request, and sends replies without waiting for the
+tablet to acknowledge the previous packet.
+
+Measured on the same machine by sending a 250 KB frame over HTTPS through a
+proxy that adds a fixed delay each way. The handshake is included; slow start
+on a real network is not.
+
+| Round trip to the laptop | Before | After |
+| --- | ---: | ---: |
+| 5 ms | 31.5 ms | 7.5 ms |
+| 20 ms | 76.4 ms | 21.8 ms |
+| 50 ms | 166.3 ms | 52.2 ms |
+
+A request whose body was not fully read, a chunked request, a WebSocket and any
+reply that was cut short still close the connection, so one request can never
+leak into the next.
+
+### Intel graphics alongside the processor
+
+At full precision ArcFace on the processor is already close to the chip's limit:
+a 20-face frame spends about 92% of its time in ArcFace and only about 5 ms each
+in detection and JPEG decoding. The rest of the request (quality checks,
+matching against 800 enrolled people, attendance) adds about 30 ms. So the one
+big cut left without lowering precision is to use more hardware.
+
+Most Intel i5 PCs also have Intel graphics. The app now checks it in the
+background after startup, so the camera works on the processor straight away:
+
+1. A separate process loads the graphics driver and compiles ArcFace, so a
+   broken driver cannot crash the app. It gives up after 5 minutes. Compiled
+   models are cached in `data/openvino-cache`, so later starts are quick.
+2. Graphics runs at full 32-bit precision and must give the same face pattern
+   as the CPU model, single and batched (every value within 0.00003).
+3. It times the processor alone, graphics alone and three ways of splitting a
+   20-face batch, and keeps the split only if it is at least 15% faster than
+   the processor alone. Single faces go to graphics only if it is at least 20%
+   faster there.
+4. A frame then sends part of its faces to graphics while the processor does
+   the rest at the same time. Any error or unusable output from graphics sends
+   that frame back to the processor and turns graphics off.
+
+The log shows the result, for example `ArcFace batches of 20 faces: 450.0 ms on
+the processor, 300.0 ms shared with Intel graphics`. This machine has no Intel
+graphics, so that speedup could not be measured here; with the processor
+standing in for graphics, a shared batch gives exactly the same output as one
+batch. AMD and NVIDIA graphics are not used. `IDENTIQ_INTEL_GRAPHICS=off` keeps
+ArcFace on the processor, and fast mode stays on the processor.
+
+Tracking faces between frames and reusing their face patterns was not added:
+attendance needs each confirmation from a fresh frame, so reused patterns would
+let one wrong match count more than once.
+
 ## 9 December 2026: recognition model benchmark and opt-in fast inference
 
 ### Result

@@ -7,7 +7,9 @@ if [ ! -x .venv/bin/python ]; then
 fi
 if ! .venv/bin/python -c 'import flask, cv2, numpy, onnxruntime, PIL, flask_sock, platform
 if platform.system() == "Darwin" and platform.machine() == "arm64":
-    import onnx' >/dev/null 2>&1; then
+    import onnx
+if platform.system() == "Linux" and platform.machine() == "x86_64":
+    import openvino' >/dev/null 2>&1; then
   .venv/bin/python -m ensurepip --upgrade
   .venv/bin/python -m pip install -r requirements.txt
 fi

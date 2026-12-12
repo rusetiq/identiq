@@ -52,9 +52,7 @@ class OrtYuNet:
         self.model_path = model_path
 
     def _prepare(self, sizes):
-        try:
-            import onnx
-        except ImportError:
+        if not self._can_resize():
             return
         try:
             model = self.model_path.read_bytes()
@@ -67,18 +65,8 @@ class OrtYuNet:
             if (width, height) in self.sessions:
                 continue
             try:
-                graph = onnx.load_model_from_string(model)
-                # The graph is convolutional. Update the fixed input and output
-                # dimensions and let the runtime infer intermediate shapes.
-                del graph.graph.value_info[:]
-                input_dims = graph.graph.input[0].type.tensor_type.shape.dim
-                input_dims[2].dim_value, input_dims[3].dim_value = height, width
-                for output in graph.graph.output:
-                    stride = int(output.name.rsplit('_', 1)[1])
-                    output.type.tensor_type.shape.dim[1].dim_value = (width // stride) * (height // stride)
-                session = self._session(graph.SerializeToString(), width, height)
-                probe = np.zeros((1, 3, height, width), np.float32)
-                outputs = session.run(OUTPUTS, {'input': probe})
+                session = self._session(self._resized(model, width, height), width, height)
+                outputs = session.run(OUTPUTS, {'input': self._input(np.zeros((height, width, 3), np.uint8))})
                 if any(not np.isfinite(output).all() for output in outputs):
                     raise ValueError('Non-finite YuNet startup output')
                 if self._use_session(session, width, height):
@@ -87,14 +75,37 @@ class OrtYuNet:
                 logger.warning('%s initialization failed at %sx%s; using OpenCV',
                                type(self).__name__, width, height, exc_info=True)
 
+    def _can_resize(self):
+        try:
+            import onnx
+        except ImportError:
+            return False
+        return True
+
+    def _resized(self, model, width, height):
+        import onnx
+        graph = onnx.load_model_from_string(model)
+        # The graph is convolutional. Update the fixed input and output
+        # dimensions and let the runtime infer intermediate shapes.
+        del graph.graph.value_info[:]
+        input_dims = graph.graph.input[0].type.tensor_type.shape.dim
+        input_dims[2].dim_value, input_dims[3].dim_value = height, width
+        for output in graph.graph.output:
+            stride = int(output.name.rsplit('_', 1)[1])
+            output.type.tensor_type.shape.dim[1].dim_value = (width // stride) * (height // stride)
+        return graph.SerializeToString()
+
     def _use_session(self, session, width, height):
         return True
+
+    def _input(self, image):
+        return cv2.dnn.blobFromImage(image)
 
     def _detect_with(self, session, image, padded_width, padded_height):
         height, width = image.shape[:2]
         if (width, height) != (padded_width, padded_height):
             image = cv2.copyMakeBorder(image, 0, padded_height - height, 0, padded_width - width, cv2.BORDER_CONSTANT)
-        outputs = session.run(OUTPUTS, {'input': cv2.dnn.blobFromImage(image)})
+        outputs = session.run(OUTPUTS, {'input': self._input(image)})
         if any(not np.isfinite(output).all() for output in outputs):
             raise ValueError('Non-finite YuNet inference output')
         faces = decode_outputs(outputs, padded_width)

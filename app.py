@@ -26,6 +26,7 @@ from attendance import Attendance
 from parent_portal import PortalAccess
 from build_info import installed_build
 from web_assets import WebAssets
+from keepalive import KeepAliveHandler
 from database_transfer import create_backup, merge_backup
 from cloud_sync import CloudSync
 from startup_check import STARTUP_BLOCKED, StartupCheckError, PeriodicStartupCheck, require_startup_enabled
@@ -921,7 +922,8 @@ def create_app(database=None, engine=None, allowed_hosts=None, *, fast_confirmat
 if __name__ == "__main__":
     try:
         create_app(fast_confirmation=os.environ.get("IDENTIQ_DEV_FAST_CONFIRMATION", "1") == "1").run(
-            host="127.0.0.1", port=int(os.environ.get("PORT", "8080")), debug=False, threaded=True)
+            host="127.0.0.1", port=int(os.environ.get("PORT", "8080")), debug=False, threaded=True,
+            request_handler=KeepAliveHandler)
     except StartupCheckError as error:
         print(error, file=sys.stderr)
         sys.exit(STARTUP_BLOCKED)
