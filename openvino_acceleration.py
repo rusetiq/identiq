@@ -4,6 +4,7 @@ import json
 import logging
 import platform
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +20,8 @@ EXACT = {'INFERENCE_PRECISION_HINT': 'f32', 'PERFORMANCE_HINT': 'LATENCY'}
 FACE_SHAPE = (1, 3, 112, 112)
 EIGHT_BIT = Path(__file__).resolve().parent / 'models' / 'arcface_w600k_r50-int8.npz'
 EIGHT_BIT_MIN_COSINE = .9999
+GRAPHICS_TOLERANCE = 3e-5
+GRAPHICS_CHECK_SECONDS = 300
 
 
 @functools.cache
@@ -38,6 +41,7 @@ class Session:
     def __init__(self, compiled, batch=1):
         self.compiled = compiled
         self.batch = batch
+        self.graphics = None
         self.inputs = [SimpleNamespace(name=port.get_any_name()) for port in compiled.inputs]
         self.outputs = [SimpleNamespace(name=port.get_any_name()) for port in compiled.outputs]
         self.local = threading.local()
@@ -48,13 +52,59 @@ class Session:
     def get_outputs(self):
         return self.outputs
 
-    def run(self, names, feed):
+    def request(self):
         request = getattr(self.local, 'request', None)
         if request is None:
             request = self.local.request = self.compiled.create_infer_request()
-        results = request.infer(feed, share_inputs=True)
+        return request
+
+    def outputs_of(self, results, names):
         return [np.array(results[self.compiled.output(name)])
                 for name in names or [output.name for output in self.outputs]]
+
+    def run(self, names, feed):
+        graphics = self.graphics
+        if graphics is not None:
+            try:
+                return graphics.run(self, names, feed)
+            except Exception as error:
+                if self.graphics is graphics:
+                    self.graphics = None
+                    logger.warning('Intel graphics stopped giving usable ArcFace results; using the processor only: %s', error)
+        return self.cpu_run(names, feed)
+
+    def cpu_run(self, names, feed):
+        return self.outputs_of(self.request().infer(feed, share_inputs=True), names)
+
+
+class Graphics:
+    def __init__(self, session, plan, device):
+        self.session = session
+        self.plan = plan
+        self.device = device
+
+    def run(self, cpu, names, feed):
+        (name, blob), = feed.items()
+        count = len(blob)
+        share = self.plan.get(count, 0)
+        if share <= 0:
+            return cpu.cpu_run(names, feed)
+        if share >= count:
+            return self.checked(self.session.cpu_run(names, feed))
+        request = self.session.request()
+        request.start_async({name: blob[:share]}, share_inputs=True)
+        try:
+            rest = cpu.cpu_run(names, {name: blob[share:]})
+        finally:
+            request.wait()
+        first = self.checked(self.session.outputs_of(request.results, names))
+        return [np.concatenate([head, tail]) for head, tail in zip(first, rest)]
+
+    @staticmethod
+    def checked(outputs):
+        if not all(np.isfinite(output).all() for output in outputs):
+            raise ValueError('Intel graphics returned an unusable face pattern')
+        return outputs
 
 
 def _unit(vector):
@@ -132,6 +182,121 @@ def _eight_bit_session(core, model_path, probes, batch):
     return session
 
 
+def _compile(core, model_path, device, batch, cache=None):
+    config = dict(EXACT)
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config['CACHE_DIR'] = str(cache)
+    model = core.read_model(str(model_path))
+    model.reshape(f'[1..{batch},3,112,112]' if batch > 1 else list(FACE_SHAPE))
+    return Session(core.compile_model(model, device, config), batch)
+
+
+def _matches(session, probes, expected, tolerance):
+    feed = session.get_inputs()[0].name
+    outputs = [session.cpu_run(None, {feed: probe})[0] for probe in probes]
+    if session.batch > 1:
+        outputs += list(session.cpu_run(None, {feed: np.concatenate(probes)})[0])
+    return all(np.allclose(_unit(output), reference, rtol=0, atol=tolerance)
+               for output, reference in zip(outputs, expected * 2))
+
+
+def graphics_check(model_path, cache, batch):
+    core = runtime()
+    if core is None:
+        return []
+    working = []
+    for device in core.available_devices:
+        if not device.startswith('GPU'):
+            continue
+        try:
+            session = _compile(core, model_path, device, batch, cache)
+            feed = session.get_inputs()[0].name
+            outputs = session.cpu_run(None, {feed: np.concatenate(_probes())})[0]
+            if np.isfinite(outputs).all():
+                working.append(device)
+        except Exception as error:
+            logger.info('OpenVINO %s unavailable for ArcFace: %s', device, error)
+    return working
+
+
+@functools.cache
+def graphics_devices(model_path, cache, batch):
+    if getattr(sys, 'frozen', False):
+        return ()
+    try:
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(model_path), str(cache), str(batch)],
+                                cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
+                                timeout=GRAPHICS_CHECK_SECONDS, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        devices = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 and result.stdout.strip() else []
+        return tuple(device for device in devices if isinstance(device, str) and device.startswith('GPU'))
+    except Exception as error:
+        logger.info('Intel graphics check did not finish: %s', error)
+        return ()
+
+
+def _rounds(jobs, rounds=3):
+    timings = {key: [] for key in jobs}
+    for job in jobs.values():
+        job()
+    for _ in range(rounds):
+        for key, job in jobs.items():
+            started = time.perf_counter()
+            job()
+            timings[key].append(time.perf_counter() - started)
+    return {key: 1000 * statistics.median(values) for key, values in timings.items()}
+
+
+def _plan(cpu, graphics, device):
+    batch = cpu.batch
+    name = cpu.get_inputs()[0].name
+    faces = np.random.default_rng(20).uniform(-1, 1, (batch, *FACE_SHAPE[1:])).astype(np.float32)
+    single = {name: faces[:1]}
+    jobs = {'cpu 1': lambda: cpu.cpu_run(None, single), 'graphics 1': lambda: graphics.cpu_run(None, single)}
+    whole = {name: faces}
+    if batch > 1:
+        jobs['cpu all'] = lambda: cpu.cpu_run(None, whole)
+        jobs['graphics all'] = lambda: graphics.cpu_run(None, whole)
+    timings = _rounds(jobs)
+    plan = {1: 1} if timings['graphics 1'] < .8 * timings['cpu 1'] else {}
+    if batch > 1:
+        ideal = timings['cpu all'] / (timings['cpu all'] + timings['graphics all'])
+        shares = sorted({round(batch * fraction) for fraction in (.7 * ideal, ideal, min(1, 1.3 * ideal))} - {0})
+        trials = {share: Graphics(graphics, {batch: share}, device) for share in shares}
+        split = _rounds({share: functools.partial(trial.run, cpu, None, whole) for share, trial in trials.items()})
+        best = min(split, key=split.get)
+        if split[best] < .85 * timings['cpu all']:
+            plan.update({count: min(count, round(count * best / batch)) for count in range(2, batch + 1)})
+            logger.info('ArcFace batches of %d faces: %.1f ms on the processor, %.1f ms shared with Intel graphics',
+                        batch, timings['cpu all'], split[best])
+    return {count: share for count, share in plan.items() if share > 0}
+
+
+def add_graphics(cpu, model_path, cache, expected):
+    try:
+        core = runtime()
+        probes = _probes()
+        for device in graphics_devices(Path(model_path), Path(cache), cpu.batch):
+            try:
+                session = _compile(core, model_path, device, cpu.batch, Path(cache))
+                if not _matches(session, probes, expected, GRAPHICS_TOLERANCE):
+                    raise ValueError('output differs from the reference CPU model')
+                plan = _plan(cpu, session, device)
+                faces = np.concatenate([_probes()[1]] * cpu.batch)
+                for share in sorted(set(plan.values())):
+                    session.cpu_run(None, {session.get_inputs()[0].name: faces[:share]})
+            except Exception as error:
+                logger.warning('OpenVINO %s unavailable for ArcFace: %s', device, error)
+                continue
+            if plan:
+                cpu.graphics = Graphics(session, plan, device)
+                logger.info('Using Intel graphics (%s) alongside the processor for ArcFace', device)
+                return cpu.graphics
+    except Exception as error:
+        logger.warning('Intel graphics unavailable for ArcFace: %s', error)
+    return None
+
+
 def arcface(model_path, reference, cache_root, gpu=False, batch=1, fast=False):
     core = runtime()
     if core is None:
@@ -140,7 +305,6 @@ def arcface(model_path, reference, cache_root, gpu=False, batch=1, fast=False):
     try:
         name = reference.get_inputs()[0].name
         expected = [_unit(reference.run(None, {name: probe})[0]) for probe in probes]
-        devices = ['CPU'] + ([device for device in core.available_devices if device.startswith('GPU')] if gpu else [])
     except Exception as error:
         logger.warning('OpenVINO could not load ArcFace: %s', error)
         return None
@@ -148,35 +312,19 @@ def arcface(model_path, reference, cache_root, gpu=False, batch=1, fast=False):
         session = _eight_bit_session(core, model_path, probes, batch)
         if session is not None:
             return session
-    chosen = None
-    for device in devices:
-        try:
-            config = dict(EXACT)
-            largest = batch if device == 'CPU' else 1
-            model = core.read_model(str(model_path))
-            model.reshape(f'[1..{largest},3,112,112]' if largest > 1 else list(FACE_SHAPE))
-            if device != 'CPU':
-                cache = cache_root / 'openvino-cache'
-                cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-                config['CACHE_DIR'] = str(cache)
-            session = Session(core.compile_model(model, device, config), largest)
-            feed = session.get_inputs()[0].name
-            outputs = [session.run(None, {feed: probe})[0] for probe in probes]
-            if largest > 1:
-                outputs += list(session.run(None, {feed: np.concatenate(probes)})[0])
-            for output, reference_output in zip(outputs, expected * 2):
-                if not np.allclose(_unit(output), reference_output, rtol=0, atol=1e-5):
-                    raise ValueError('output differs from the reference CPU model')
-            elapsed = _median_ms(session, probes[1])
-        except Exception as error:
-            logger.warning('OpenVINO %s unavailable for ArcFace: %s', device, error)
-            continue
-        if chosen is None or elapsed < .8 * chosen[1]:
-            chosen = (session, elapsed, device)
-    if chosen is None:
+    try:
+        session = _compile(core, model_path, 'CPU', batch)
+        if not _matches(session, probes, expected, 1e-5):
+            raise ValueError('output differs from the reference CPU model')
+        elapsed = _median_ms(session, probes[1])
+    except Exception as error:
+        logger.warning('OpenVINO CPU unavailable for ArcFace: %s', error)
         return None
-    logger.info('Using OpenVINO %s for ArcFace inference (%.1f ms per face)', chosen[2], chosen[1])
-    return chosen[0]
+    logger.info('Using OpenVINO CPU for ArcFace inference (%.1f ms per face)', elapsed)
+    if gpu:
+        threading.Thread(target=add_graphics, args=(session, model_path, cache_root / 'openvino-cache', expected),
+                         name='intel-graphics-check', daemon=True).start()
+    return session
 
 
 class OpenVinoYuNet(CpuYuNet):
@@ -206,3 +354,7 @@ class OpenVinoYuNet(CpuYuNet):
         steps.input('input').model().set_layout(openvino.Layout('NCHW'))
         steps.input('input').preprocess().convert_element_type(openvino.Type.f32)
         return Session(self.core.compile_model(steps.build(), 'CPU', EXACT))
+
+
+if __name__ == '__main__':
+    print(json.dumps(graphics_check(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))))

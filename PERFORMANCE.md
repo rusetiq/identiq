@@ -122,6 +122,41 @@ A request whose body was not fully read, a chunked request, a WebSocket and any
 reply that was cut short still close the connection, so one request can never
 leak into the next.
 
+### Intel graphics alongside the processor
+
+At full precision ArcFace on the processor is already close to the chip's limit:
+a 20-face frame spends about 92% of its time in ArcFace and only about 5 ms each
+in detection and JPEG decoding. The rest of the request (quality checks,
+matching against 800 enrolled people, attendance) adds about 30 ms. So the one
+big cut left without lowering precision is to use more hardware.
+
+Most Intel i5 PCs also have Intel graphics. The app now checks it in the
+background after startup, so the camera works on the processor straight away:
+
+1. A separate process loads the graphics driver and compiles ArcFace, so a
+   broken driver cannot crash the app. It gives up after 5 minutes. Compiled
+   models are cached in `data/openvino-cache`, so later starts are quick.
+2. Graphics runs at full 32-bit precision and must give the same face pattern
+   as the CPU model, single and batched (every value within 0.00003).
+3. It times the processor alone, graphics alone and three ways of splitting a
+   20-face batch, and keeps the split only if it is at least 15% faster than
+   the processor alone. Single faces go to graphics only if it is at least 20%
+   faster there.
+4. A frame then sends part of its faces to graphics while the processor does
+   the rest at the same time. Any error or unusable output from graphics sends
+   that frame back to the processor and turns graphics off.
+
+The log shows the result, for example `ArcFace batches of 20 faces: 450.0 ms on
+the processor, 300.0 ms shared with Intel graphics`. This machine has no Intel
+graphics, so that speedup could not be measured here; with the processor
+standing in for graphics, a shared batch gives exactly the same output as one
+batch. AMD and NVIDIA graphics are not used. `IDENTIQ_INTEL_GRAPHICS=off` keeps
+ArcFace on the processor, and fast mode stays on the processor.
+
+Tracking faces between frames and reusing their face patterns was not added:
+attendance needs each confirmation from a fresh frame, so reused patterns would
+let one wrong match count more than once.
+
 ## 9 December 2026: recognition model benchmark and opt-in fast inference
 
 ### Result

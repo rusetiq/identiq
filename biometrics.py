@@ -280,7 +280,10 @@ def _recognizer_for_device(model_path, cache_root):
     faster per face; see PERFORMANCE.md for its measured accuracy. If it cannot
     be prepared or fails its startup check, full-precision Core ML is used.
     On Intel and AMD PCs the same setting opts into an 8-bit ArcFace, which is
-    used only when it gives the checked results on this processor.
+    used only when it gives the checked results on this processor. At full
+    precision those PCs also share big face batches with Intel graphics when it
+    gives the same results and is clearly faster; IDENTIQ_INTEL_GRAPHICS=off
+    keeps ArcFace on the processor.
     """
     cpu = _cpu_recognizer(model_path)
     backend = os.environ.get('IDENTIQ_INFERENCE_BACKEND', '').strip().lower()
@@ -293,7 +296,8 @@ def _recognizer_for_device(model_path, cache_root):
         if backend != 'cpu':
             import openvino_acceleration
             accelerated = openvino_acceleration.arcface(
-                model_path, cpu, cache_root.parent, gpu=backend == 'gpu', batch=MAX_FACES,
+                model_path, cpu, cache_root.parent, gpu=backend != 'fast' and os.environ.get(
+                    'IDENTIQ_INTEL_GRAPHICS', '').strip().lower() not in ('0', 'off', 'no', 'false'), batch=MAX_FACES,
                 fast=backend == 'fast')
             if accelerated is not None:
                 return accelerated, 'openvino'
